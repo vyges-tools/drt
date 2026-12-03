@@ -1470,6 +1470,7 @@ fn run_queue(cx: &DrCtx<'_>, pv: &PaView, cw: &mut CostWorker<'_, '_>, nets: &[D
         is_supply: &is_supply,
         inst_index: &inst_idx,
         fixed: &fixed,
+        pin_shapes: &|k| cx.term_shapes(&t.term_fixed[k]),
         ndr_spacing: &ndr_spacing,
         max_ndr_spacing: &max_ndr,
         marker_decay: args.decay,

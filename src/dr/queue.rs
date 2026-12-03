@@ -98,6 +98,8 @@ pub struct QueueCtx<'a> {
     pub inst_index: &'a dyn Fn(&str) -> usize,
     /// The design's shapes in the extended box, owned and fixed.
     pub fixed: &'a [(Owner, usize, Rect)],
+    /// A terminal's shapes (layer, rectangle), design coordinates, by its index in the terminal list.
+    pub pin_shapes: &'a dyn Fn(usize) -> Vec<(usize, Rect)>,
     /// Per worker net with a non-default rule: its spacing per z; the technology's largest.
     pub ndr_spacing: &'a dyn Fn(usize) -> Option<Vec<i32>>,
     pub max_ndr_spacing: &'a [i32],
@@ -670,9 +672,8 @@ fn is_patch_valid(p: &PatchWire, rb: &Rect) -> bool {
 }
 
 /// `checkMetalShape_addPatch`, its second half: the patch's worker net. The design net's only
-/// worker net; with several, `checkMetalShape_patchOwner_helper` — the first (worker order) whose
-/// pin box, else one of its boundary shapes, else one of its route shapes (each in order) meets
-/// the patch's box.
+/// worker net; with several, [`patch_owner_helper`] — the first (worker order) with metal on the
+/// patch's layer meeting the patch's box.
 ///
 /// ⛔ A DIVERGENCE from the reference by decision (drt divergence register D4; OpenROAD issue
 /// #12191). Upstream rule: that box is `patch->getOffsetBox()`, the box RELATIVE to the patch's
@@ -688,7 +689,10 @@ fn area_patch_owner(q: &QueueCtx<'_>, nets: &[DrNet], state: &[NetState], p: &cr
         return Some(mine[0]);
     }
     let tech = q.mcfg.tech;
-    patch_owner_helper(patch_box(p), mine.into_iter().map(|i| (i, nets[i].pin_box, state[i].ext.iter().chain(&state[i].figs).map(|f| fig_bbox(tech, f)).collect())))
+    patch_owner_helper(p.layer, patch_box(p), mine.into_iter().map(|i| {
+        let pins = nets[i].pins.iter().filter_map(|x| x.term).flat_map(|t| (q.pin_shapes)(t));
+        (i, pins.chain(state[i].ext.iter().chain(&state[i].figs).flat_map(|f| f.metal(tech))).collect())
+    }))
 }
 
 /// The patch's absolute box (`drPatchWire::getBBox()`): its offset box moved to its origin. The
@@ -698,32 +702,19 @@ fn patch_box(p: &crate::gc::AreaPatch) -> Rect {
     Rect::new(p.offset.xl + o.0, p.offset.yl + o.1, p.offset.xh + o.0, p.offset.yh + o.1)
 }
 
-/// `checkMetalShape_patchOwner_helper` on the patch's absolute box (divergence D4, internal patch
-/// 0007 v2): the first candidate worker net, in order, whose pin box, then one of its shapes'
-/// boxes (boundary shapes, then route shapes, in order) meets it (`Rect::intersects`: closed
-/// boxes, so touching counts).
-fn patch_owner_helper(b: Rect, cands: impl Iterator<Item = (usize, Rect, Vec<Rect>)>) -> Option<usize> {
-    let meets = |r: &Rect| r.xh >= b.xl && r.xl <= b.xh && r.yh >= b.yl && r.yl <= b.yh;
-    for (i, pin_box, figs) in cands {
-        if meets(&pin_box) || figs.iter().any(meets) {
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// A route shape's box (`drConnFig::getBBox`): a wire's, a via's over its three layers, a patch's.
-fn fig_bbox(tech: &crate::tech::Tech, f: &DrFig) -> Rect {
-    match *f {
-        DrFig::Seg { begin, end, width, begin_ext, end_ext, .. } => DrFig::seg_box(begin, end, width, begin_ext, end_ext),
-        DrFig::Via { via, origin, .. } => {
-            let vd = &tech.via_defs[via];
-            let all: Vec<&Rect> = vd.layer1_figs.iter().chain(&vd.cut_figs).chain(&vd.layer2_figs).collect();
-            let b = all.iter().skip(1).fold(*all[0], |a, f| Rect::new(a.xl.min(f.xl), a.yl.min(f.yl), a.xh.max(f.xh), a.yh.max(f.yh)));
-            Rect::new(b.xl + origin.0, b.yl + origin.1, b.xh + origin.0, b.yh + origin.1)
-        }
-        DrFig::Patch { origin, offset, .. } => Rect::new(offset.xl + origin.0, offset.yl + origin.1, offset.xh + origin.0, offset.yh + origin.1),
-    }
+/// The worker net a patch belongs to (divergence D4): the first candidate, in order, with metal on
+/// the PATCH'S LAYER that meets the patch's absolute box — its pins' shapes, then its boundary
+/// shapes, then its route shapes (closed boxes: touching counts, since a patch abuts the polygon
+/// edge it grows from).
+///
+/// Upstream rule (`checkMetalShape_patchOwner_helper`): the net's pin box, then each shape's whole
+/// box, on no particular layer. The pin box is not a pin's shape but the bounding box of the
+/// chosen access points of every pin of the worker net (`initNets_numPinsIn`), so a patch anywhere
+/// between two pins went to the first net spanning it, and a patch on one layer to a wire crossing
+/// on another (maintainer's finding on OpenROAD PR #12310).
+fn patch_owner_helper(layer: usize, b: Rect, cands: impl Iterator<Item = (usize, Vec<(usize, Rect)>)>) -> Option<usize> {
+    let meets = |&(l, r): &(usize, Rect)| l == layer && r.xh >= b.xl && r.xl <= b.xh && r.yh >= b.yl && r.yl <= b.yh;
+    cands.into_iter().find(|(_, metal)| metal.iter().any(meets)).map(|(i, _)| i)
 }
 
 /// The corner-spacing patch gate: the technology has corner spacing. DIVERGES from the reference
@@ -1424,10 +1415,11 @@ mod tests {
         let zero = |_: usize| 0;
         let no = |_: &str| false;
         let idx = |_: &str| 0;
+        let no_pins = |_: usize| Vec::new();
         let no_sp = |_: usize| None;
         let unpinned = |_: usize| false;
         let r = Rect::new(0, 0, 2000, 2000);
-        let q = QueueCtx { mcfg: &mcfg, route_box: r, drc_box: r, name: &name, net_ctx: &no_ctx, ndr: &no_ndr, max_ripup_avoids: &zero, is_supply: &no, inst_index: &idx, fixed: &[], ndr_spacing: &no_sp, max_ndr_spacing: &[], marker_decay: 0.0, maze_end_iter: 1, markers_drive: true, pinned: &unpinned };
+        let q = QueueCtx { mcfg: &mcfg, route_box: r, drc_box: r, name: &name, net_ctx: &no_ctx, ndr: &no_ndr, max_ripup_avoids: &zero, is_supply: &no, inst_index: &idx, fixed: &[], pin_shapes: &no_pins, ndr_spacing: &no_sp, max_ndr_spacing: &[], marker_decay: 0.0, maze_end_iter: 1, markers_drive: true, pinned: &unpinned };
         let seg = |y: i32| DrFig::Seg { layer: 2, begin: (100, y), end: (900, y), width: 140, begin_ext: 70, end_ext: 70, bi: (0, 0, 0), ei: (0, 0, 0), tapered: false, begin_trunc: false, end_trunc: false };
         let net = |id: usize, n: usize, y: i32| DrNet { id, net: n, pins: vec![], num_pins_in: 0, pin_box: r, ext: vec![], route: vec![seg(y)] };
         let nets = vec![net(0, 0, 200), net(1, 0, 600), net(2, 1, 1000)];
@@ -1443,23 +1435,34 @@ mod tests {
     /// net with several worker nets): the box compared is the patch's OFFSET box (relative to its
     /// origin — the reference's trace shows (-70, -300, 70, 0) for a patch at (87210, 68320)), and
     /// it must strictly overlap, so a worker net is found only when a shape of it reaches the
-    /// design's origin. Our rule, the reference patched with internal patch 0007 v2: the patch's
-    /// ABSOLUTE box, and touching counts (a patch abuts the shape it grows from). First match in
-    /// order; pin box before shapes.
+    /// design's origin. Our rule: the patch's ABSOLUTE box, and touching counts (a patch abuts the
+    /// shape it grows from). First match in order.
     #[test]
     fn a_patch_owner_is_looked_up_by_where_the_patch_is_touching_included() {
         let b = Rect::new(87210 - 70, 68320 - 300, 87210 + 70, 68320);
-        let far = |i| (i, Rect::new(1000, 1000, 2000, 2000), vec![Rect::new(-70, -300, 70, 0)]);
-        assert_eq!(patch_owner_helper(b, [far(0), far(1)].into_iter()), None, "the origin-relative box does not count");
-        let abutting = (1, Rect::new(5000, 5000, 6000, 6000), vec![Rect::new(9000, 9000, 9100, 9100), Rect::new(87140, 68320, 87280, 68600)]);
-        assert_eq!(patch_owner_helper(b, [far(0), abutting.clone()].into_iter()), Some(1), "a shape sharing only an edge owns it");
-        let on_pin = (2, Rect::new(87000, 68000, 88000, 69000), vec![]);
-        assert_eq!(patch_owner_helper(b, [on_pin, abutting].into_iter()), Some(2), "the first in order, pin box first");
-        let apart = (3, Rect::new(87281, 68000, 87300, 68100), vec![Rect::new(87000, 68321, 87100, 68400)]);
-        assert_eq!(patch_owner_helper(b, [apart].into_iter()), None, "one unit apart");
+        let far = |i| (i, vec![(2, Rect::new(-70, -300, 70, 0))]);
+        assert_eq!(patch_owner_helper(2, b, [far(0), far(1)].into_iter()), None, "the origin-relative box does not count");
+        let abutting = (1, vec![(2, Rect::new(9000, 9000, 9100, 9100)), (2, Rect::new(87140, 68320, 87280, 68600))]);
+        assert_eq!(patch_owner_helper(2, b, [far(0), abutting.clone()].into_iter()), Some(1), "a shape sharing only an edge owns it");
+        let on_pin = (2, vec![(2, Rect::new(87000, 68000, 88000, 69000))]);
+        assert_eq!(patch_owner_helper(2, b, [on_pin, abutting].into_iter()), Some(2), "the first in order");
+        let apart = (3, vec![(2, Rect::new(87281, 68000, 87300, 68100)), (2, Rect::new(87000, 68321, 87100, 68400))]);
+        assert_eq!(patch_owner_helper(2, b, [apart].into_iter()), None, "one unit apart");
         // The box looked up is the absolute one: the trace's offset box at the trace's origin.
         let p = crate::gc::AreaPatch { layer: 2, origin: (87210, 68320), offset: Rect::new(-70, -300, 70, 0), owner: Owner::Net("n".into()) };
         assert_eq!(patch_box(&p), b, "the offset box moved to the origin, not the offset box");
+    }
+
+    /// ⛔ Divergence D4, the layer. Upstream rule: a shape's whole box is compared, whatever layer it
+    /// is on, so a wire of another worker net crossing above takes the patch. Our rule: only metal
+    /// on the patch's layer; the net whose wire the patch grows from owns it.
+    #[test]
+    fn a_patch_is_not_owned_by_a_net_crossing_it_on_another_layer() {
+        let b = Rect::new(100, 0, 200, 50);
+        let crossing = (0, vec![(4, Rect::new(120, -1000, 180, 1000))]);
+        let grown_from = (1, vec![(2, Rect::new(0, 0, 100, 50))]);
+        assert_eq!(patch_owner_helper(2, b, [crossing.clone(), grown_from].into_iter()), Some(1));
+        assert_eq!(patch_owner_helper(2, b, [crossing].into_iter()), None, "no metal on the layer: no owner");
     }
 
     /// Rule (`checkMetalShape_addPatch`, its end): per area patch in order, the owner first — a
