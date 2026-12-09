@@ -50,7 +50,7 @@ jobs:
       - name: Test
         run: cargo test --verbose
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --release --all-targets -- -D warnings
 
   cli:
     name: command (build & test)
@@ -92,6 +92,9 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo test --release --features odb --verbose
+      - name: Clippy
+        # The command and the database reader too: the release profile, warnings denied.
+        run: cargo clippy --release --all-targets --features odb -- -D warnings
       - name: Smoke the contract
         run: |
           ./target/release/vyges-drt --version
