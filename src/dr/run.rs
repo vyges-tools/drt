@@ -280,7 +280,7 @@ pub fn init_design_io(db: &Db, tech: &Tech, opts: &Options, log: Sink) -> Res<De
     // DRT-334), then its skipped LEF58_MINSTEP rules (MAXEDGES above 1, DRT-335), then its skipped
     // LEF58_AREA rules (DRT-311..316) (`setRoutingLayerProperties`), then its skipped
     // LEF58_MINIMUMCUT rules (DRT-317..319, later in `addRoutingLayer`); on a cut layer its skipped
-    // LEF58 cut spacing rules (ADJACENTCUTS DRT-45 / 46 / 48 / 51 / 52, two WITHIN values DRT-359,
+    // LEF58 cut spacing rules (ADJACENTCUTS DRT-45 / 46 / 48 / 51 / 52,
     // unchecked LAYER rules DRT-353 / 354, in rule order), then its skipped LEF58_ENCLOSURE
     // rules, then its skipped LEF58_MAXSPACING rules (no CUTCLASS, DRT-350)
     // (`setCutLayerProperties` reads them in that order).

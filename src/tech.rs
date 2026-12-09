@@ -564,7 +564,11 @@ pub struct AdjacentCuts {
     pub center_to_center: bool,
     pub adjacent_cuts: i32,
     pub two_cuts: Option<i32>,
+    /// The WITHIN upper bound: the only value, or the second of two (`getCutWithin`).
     pub within: i32,
+    /// With two WITHIN values, the first: a cut other than the checked one closer than it is not
+    /// counted (`hasTwoCutWithin` / `getCutWithin1`). None with one value.
+    pub within1: Option<i32>,
     pub class: usize,
     pub no_prl: bool,
 }
@@ -1313,25 +1317,14 @@ pub mod read {
     // patched reference drops those rules, so the list holds no rule this engine reads, and a
     // checked rule beside one judges every net. Every other SAMENET form is refused.
 
-    /// The clause of an ADJACENTCUTS rule with two WITHIN values, which this engine skips.
-    ///
-    /// ⛔ A DIVERGENCE from the reference by decision (drt divergence register D7). Upstream rule
-    /// (io `setCutLayerProperties`): only the first WITHIN is read, and GC uses it as the upper
-    /// bound, so `WITHIN w1 w2` is checked as `WITHIN w1` (upstream OpenROAD issue #12202). Our
-    /// rule, the reference patched with internal patch 0012: warn (DRT-359,
-    /// [`lef58_cut_spacing_skip_warnings`]) and skip the rule, after the reference's own skips.
-    pub const ADJ_TWO_WITHIN: &str = "ADJACENTCUTS WITHIN with two values";
-
-    /// The patched reference's io warnings for the LEF58 cut spacing rules of cut layer `layer`
-    /// that only its fixes skip, in rule order (io's one loop over the rules): DRT-359 for an
-    /// ADJACENTCUTS rule with a second WITHIN value ([`ADJ_TWO_WITHIN`], internal patch 0012,
-    /// divergence D7, OpenROAD issue #12202), DRT-353 for a LAYER rule with no CUTCLASS and DRT-354
-    /// for one with a CUTCLASS but neither corner ([`LAYER_UNCHECKED`], internal patch 0005,
-    /// divergence D6, #12187). The unpatched reference says nothing for any of them.
+    /// The io warnings for the LEF58 cut spacing rules of cut layer `layer` it skips, in rule
+    /// order (io's one loop over the rules): the reference's own ADJACENTCUTS skips
+    /// ([`adjacent_cuts_skip_code`]), and the patched reference's DRT-353 for a LAYER rule with no
+    /// CUTCLASS and DRT-354 for one with a CUTCLASS but neither corner ([`LAYER_UNCHECKED`],
+    /// internal patch 0005, divergence D6, #12187), which the unpatched reference does not say.
     pub fn lef58_cut_spacing_skip_warnings(db: &Db, layer: &str, classes: &[CutClass]) -> Vec<(u16, String)> {
         (0..db.num_layer_get_tech_layer_cut_spacing_rules(layer))
             .filter_map(|k| match cut_layer_rule(db, layer, k, classes) {
-                Ok(Lef58CutRule::Skipped(c)) if c == ADJ_TWO_WITHIN => Some((359, format!("Unsupported branch WITHIN with two values in LEF58_SPACING ADJACENTCUTS for layer {layer}, skipping rule."))),
                 Ok(Lef58CutRule::Skipped(c)) if c == LAYER_NO_CLASS || c == LAYER_NO_CLASS_SAME_NET => Some((353, format!("Unsupported LEF58_SPACING LAYER rule without CUTCLASS for layer {layer}, skipping rule."))),
                 Ok(Lef58CutRule::Skipped(c)) if c == LAYER_NO_CORNER || c == LAYER_NO_CORNER_SAME_NET => Some((354, format!("Unsupported LEF58_SPACING LAYER CUTCLASS rule without CONCAVECORNER or NONEOLCONVEXCORNER for layer {layer}, skipping rule."))),
                 Ok(Lef58CutRule::Skipped(c)) => adjacent_cuts_skip_code(c)
@@ -1357,21 +1350,23 @@ pub mod read {
 
     /// io's ADJACENTCUTS branch for LEF58 cut spacing rule `k` of cut layer `layer`: EXACTALIGNED,
     /// EXCEPTSAMEPGNET, CUTCLASS … TO ALL, SIDEPARALLELOVERLAP and SAMEMASK, tested in that order,
-    /// skip the rule (io warns and drops it), then a second WITHIN value ([`ADJ_TWO_WITHIN`]:
-    /// skipped as the reference patched with internal patch 0012 skips it, divergence D7);
-    /// otherwise io keeps the spacing, CENTERTOCENTER, the adjacent-cut count, TWOCUTS, the WITHIN
-    /// value, the class (none when the rule names none) and NOPRL. `Err` names a clause io keeps
+    /// skip the rule (io warns and drops it); otherwise io keeps the spacing, CENTERTOCENTER, the
+    /// adjacent-cut count, TWOCUTS, the WITHIN value(s), the class (none when the rule names none)
+    /// and NOPRL.
+    ///
+    /// Rule (io `setCutLayerProperties`, since the b6cfa691 pin, OpenROAD #12260): with a second
+    /// WITHIN value the first is the lower bound (`within1`) and the second the upper (`within`);
+    /// with one value it is the upper bound and there is no lower one. `Err` names a clause io keeps
     /// but this engine does not model: SAMENET (the rule would join the same-net list, which
     /// changes how the different-net rules judge one net), SAMEMETAL or SAMEVIA and TWOCUTS
     /// SAMECUT (kept by io, read by no check).
     pub fn adjacent_cuts_rule(db: &Db, layer: &str, k: usize, classes: &[CutClass]) -> Result<Lef58CutRule, &'static str> {
-        let skipped: [(bool, &'static str); 6] = [
+        let skipped: [(bool, &'static str); 5] = [
             (db.cutspacingrule_is_exact_aligned(layer, k), "ADJACENTCUTS EXACTALIGNED"),
             (db.cutspacingrule_is_except_same_pgnet(layer, k), "ADJACENTCUTS EXCEPTSAMEPGNET"),
             (db.cutspacingrule_is_cut_class_to_all(layer, k), "ADJACENTCUTS CUTCLASS TO ALL"),
             (db.cutspacingrule_is_side_parallel_overlap(layer, k), "ADJACENTCUTS SIDEPARALLELOVERLAP"),
             (db.cutspacingrule_is_same_mask(layer, k), "ADJACENTCUTS SAMEMASK"),
-            (db.cutspacingrule_get_second_within(layer, k) > 0, ADJ_TWO_WITHIN),
         ];
         if let Some((_, clause)) = skipped.iter().find(|(set, _)| *set) {
             return Ok(Lef58CutRule::Skipped(clause));
@@ -1384,6 +1379,7 @@ pub mod read {
         if let Some((_, clause)) = unmodelled.iter().find(|(set, _)| *set) {
             return Err(clause);
         }
+        let second_within = db.cutspacingrule_get_second_within(layer, k);
         let name = db.cutspacingrule_get_cut_class(layer, k);
         let class = if name.is_empty() {
             0
@@ -1398,7 +1394,8 @@ pub mod read {
             center_to_center: db.cutspacingrule_is_center_to_center(layer, k),
             adjacent_cuts: db.cutspacingrule_get_adjacent_cuts(layer, k) as i32,
             two_cuts: db.cutspacingrule_is_two_cuts_valid(layer, k).then(|| db.cutspacingrule_get_two_cuts(layer, k) as i32),
-            within: db.cutspacingrule_get_within(layer, k),
+            within: if second_within > 0 { second_within } else { db.cutspacingrule_get_within(layer, k) },
+            within1: (second_within > 0).then(|| db.cutspacingrule_get_within(layer, k)),
             class,
             no_prl: db.cutspacingrule_is_no_prl(layer, k),
         }))

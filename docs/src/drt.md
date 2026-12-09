@@ -145,9 +145,9 @@ CONCAVECORNER`, its plain form, and `SPACING s LAYER l CUTCLASS c NONEOLCONVEXCO
 m]`), and LEF58 cut spacing with adjacent cuts (`SPACING s [CENTERTOCENTER] ADJACENTCUTS n
 [TWOCUTS t] WITHIN w [CUTCLASS c] [NOPRL]`; with `EXACTALIGNED`, `EXCEPTSAMEPGNET`, `TO ALL`,
 `SIDEPARALLELOVERLAP` or `SAMEMASK` the rule is skipped with a warning, as the reference skips
-it; with two `WITHIN` values (`WITHIN w1 w2`) it is skipped with the warning the reference's own
-fix prints, DRT-359, where the unpatched reference keeps only `w1`, upstream OpenROAD issue
-#12202; every other LEF58 cut spacing form is refused), and
+it; with two `WITHIN` values (`WITHIN w1 w2`) `w1` is a lower bound, below which a cut other
+than the checked one is not counted, and `w2` the upper bound, as the reference reads them since
+OpenROAD #12260; every other LEF58 cut spacing form is refused), and
 `LEF58_AREA` on a routing layer (`AREA a` with `RECTWIDTH w` or `EXCEPTRECTANGLE`: checked, and
 patched on the routed net as the reference patches it; a rule with `EXCEPTMINWIDTH`,
 `EXCEPTEDGELENGTH`, `EXCEPTMINSIZE`, `EXCEPTSTEP`, `MASK` or `LAYER` is skipped with a warning, as
@@ -262,8 +262,6 @@ not reach the routes still match the unpatched reference.
 - **End-of-line `TOCONCAVECORNER` / `TONOTCHLENGTH`.** The reference reads either form as a plain
   end-of-line rule with `WITHIN` 0 (upstream OpenROAD issue #12174). This router skips it with the
   fixed reference's warning (DRT-357, DRT-358).
-- **`ADJACENTCUTS` with two `WITHIN` values.** The reference keeps only the first value (upstream
-  OpenROAD issue #12202). This router skips the rule with the fixed reference's warning (DRT-359).
 - **A cut spacing `LAYER` rule it never checks.** With no `CUTCLASS`, or a class but neither
   corner, the reference keeps the rule, never checks it, and a `SAMENET` one makes every other
   LEF58 cut spacing rule of the layer judge one net only (upstream OpenROAD issues #12187 and

@@ -3149,14 +3149,22 @@ impl<'a> Worker<'a> {
     /// whose class (by width and length) is the rule's — with NOPRL only those with no parallel
     /// run on either axis (abutting counts as none), or at distance 0; the count starts at -1, so
     /// the cut counts itself when it is of the class; at least `need` passes.
+    ///
+    /// Rule (both checks, since the b6cfa691 pin, OpenROAD #12260): with two WITHIN values the
+    /// query and the upper bound are the second, and a rectangle OTHER than the cut itself closer
+    /// than the first (squared, the same measure) is not counted; the cut still counts itself.
     fn lef58_cut_spacing_has_adj_cuts(&self, layer: usize, k: usize, con: &AdjacentCuts, need: i32, no_prl: bool) -> bool {
         let r = self.shapes[layer][k].rect;
         let within2 = i64::from(con.within).pow(2);
+        let within1_2 = con.within1.map(|w| i64::from(w).pow(2));
         let mut cnt = -1;
         for p in self.query(layer, &bloat(&r, con.within)) {
             let pr = self.shapes[layer][p].rect;
             let d2 = cut_d2(&r, &pr, con.center_to_center);
             if d2 >= within2 {
+                continue;
+            }
+            if within1_2.is_some_and(|w1| p != k && d2 < w1) {
                 continue;
             }
             if self.tech.layers[layer].cut_class_of(pr.dx().min(pr.dy()), pr.dx().max(pr.dy())) != con.class {
@@ -5542,7 +5550,7 @@ mod adjacent_cuts_tests {
     use crate::tech::CutClass;
 
     fn rule() -> AdjacentCuts {
-        AdjacentCuts { spacing: 100, center_to_center: true, adjacent_cuts: 2, two_cuts: None, within: 120, class: 1, no_prl: false }
+        AdjacentCuts { spacing: 100, center_to_center: true, adjacent_cuts: 2, two_cuts: None, within: 120, within1: None, class: 1, no_prl: false }
     }
 
     fn cut(x: i32, y: i32) -> Rect {
@@ -5639,6 +5647,41 @@ mod adjacent_cuts_tests {
         assert!(run(vec![t], &one_side).is_empty());
         // The TWOCUTS count ignores NOPRL: B runs parallel to A and still counts.
         assert_eq!(run(vec![AdjacentCuts { no_prl: true, ..t }], &tri(cut(0, 0))[..2]).len(), 1);
+    }
+
+    /// The reference's gcTest `cut_spc_adjacent_cuts_two_within_{no_viol,viol}` (b6cfa691,
+    /// OpenROAD #12260), ported: four 110-square cuts of class VA, three 180 (centre to centre)
+    /// from the middle one; SPACING 190 CENTERTOCENTER ADJACENTCUTS 3 WITHIN w1 w2 CUTCLASS VA.
+    /// Rule (`_hasAdjCuts`): a cut other than the checked one closer than w1 is not counted, so
+    /// with w1 = 190 the middle cut has no neighbour and nothing is marked; with [150, 200) all
+    /// three count and each pair with the middle cut is marked.
+    #[test]
+    fn two_within_values_bound_the_count_from_below() {
+        let run_va = |within1: i32, within: i32| {
+            let mut t = tests::tech();
+            t.layers[3].cut_spacing = None;
+            t.layers[3].cut_classes = vec![CutClass { name: "VA".into(), width: 110, length: 110 }];
+            let con = AdjacentCuts { spacing: 190, center_to_center: true, adjacent_cuts: 3, two_cuts: None, within, within1: Some(within1), class: 1, no_prl: false };
+            t.layers[3].lef58_cut_spacing = vec![Lef58CutSpacing::AdjacentCuts(con)];
+            let mut w = Worker::new(&t);
+            for (n, (x, y)) in [("n1", (1000, 1000)), ("n2", (1000, 820)), ("n3", (820, 1000)), ("n4", (1000, 1180))] {
+                w.add(&Owner::Net(n.into()), 3, Rect::new(x, y, x + 110, y + 110), false);
+            }
+            w.init();
+            w.run().iter().filter(|m| matches!(m.rule, Rule::Lef58CutSpacing(_))).count()
+        };
+        assert_eq!(run_va(190, 250), 0);
+        assert_eq!(run_va(150, 200), 3);
+    }
+
+    // Rule (`_hasAdjCuts`): the lower bound exempts only the cut itself, which still counts.
+    #[test]
+    fn the_cut_itself_counts_under_the_lower_bound() {
+        let two = AdjacentCuts { within1: Some(60), ..rule() };
+        // B and C are 90 from A (in [60, 120)): A counts itself and both, as with one value.
+        assert_eq!(run(vec![two], &tri(cut(1000, 1090))).len(), 2);
+        // With the lower bound at 100 they are too close to count.
+        assert!(run(vec![AdjacentCuts { within1: Some(100), ..rule() }], &tri(cut(1000, 1090))).is_empty());
     }
 
     // Rule (`_adjCut`): edge to edge without CENTERTOCENTER, for the spacing and for WITHIN.
