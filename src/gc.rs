@@ -5138,6 +5138,60 @@ mod eol_tests {
         assert!(lef58(len(true, 300, false), &step).is_empty(), "MAXLENGTH 300: neither side");
     }
 
+    // Upstream regression `eol_two_sides` (drt/test, b6cfa691; its .drcok, ported): three LEF58
+    // end-of-line rules, SPACING 0.21 ENDOFLINE 0.08 WITHIN 0.02, with MINLENGTH 0.2 TWOSIDES
+    // (metal1), MAXLENGTH 0.2 with PARALLELEDGE 0.2 WITHIN 0.2 TWOEDGES (metal2) and MINLENGTH 0.2
+    // with that PARALLELEDGE (metal3), on its DEF's wires (2000 units a micron, width 140, ends
+    // extended 70 unless the DEF gives 0), each rule alone on layer 4. The rule (OpenROAD #12502):
+    // TWOSIDES qualifies the length check, TWOEDGES the parallel edges. One marker per layer, the
+    // reference's: a line end whose shorter side fails MINLENGTH TWOSIDES is exempt, one whose
+    // longer side fails MAXLENGTH with TWOEDGES and a neighbour on only one side is exempt.
+    #[test]
+    fn upstream_eol_two_sides_gives_the_reference_markers() {
+        use crate::tech::EolLength;
+        // A DEF wire from (x1, y1) to (x2, y2), its two end extensions given.
+        let seg = |x1: i32, y1: i32, x2: i32, y2: i32, e1: i32, e2: i32| {
+            if x1 == x2 {
+                Rect::new(x1 - 70, y1.min(y2) - e1, x1 + 70, y1.max(y2) + e2)
+            } else {
+                Rect::new(x1.min(x2) - e1, y1 - 70, x1.max(x2) + e2, y1 + 70)
+            }
+        };
+        let base = EolRule { space: 420, width: 160, within: 40, ..rule() };
+        let pe = Some(ParallelEdge { space: 400, within: 400, two_edges: true });
+        let len = |max| Some(EolLength { max, length: 400, two_sides: false });
+        // The jogged wire at x (2000 or 7000), a straight neighbour above it, and the two short
+        // wires either side of its end (when present).
+        let jog = |n: &'static str, x: i32, jog: bool| {
+            let mut v = vec![(n, seg(x, 2000, x, 3000, 70, 0), false)];
+            if jog {
+                v.push((n, seg(x - 600, 2600, x, 2600, 70, 70), false));
+            }
+            v
+        };
+        let side = |n: &'static str, x: i32| (n, seg(x, 2920, x, 3130, 0, 0), false);
+        let nbr = |n: &'static str, x: i32| (n, seg(x - 600, 3420, x + 600, 3420, 70, 70), false);
+        // metal1: MINLENGTH 0.2 TWOSIDES.
+        let mut m1 = jog("min_one", 2000, true);
+        m1.extend([nbr("min_one_neighbor", 2000)]);
+        m1.extend(jog("min_both", 7000, false));
+        m1.extend([nbr("min_both_neighbor", 7000)]);
+        let r1 = EolRule { length: Some(EolLength { max: false, length: 400, two_sides: true }), ..base };
+        assert_eq!(lef58(r1, &m1), vec![Rect::new(6930, 3000, 7070, 3350)], "metal1: min_both only");
+        // metal2: MAXLENGTH 0.2 with PARALLELEDGE TWOEDGES.
+        let mut m2 = jog("max_one", 2000, true);
+        m2.extend([nbr("max_one_neighbor", 2000), side("max_one_left", 1690), side("max_one_right", 2310)]);
+        m2.extend(jog("one_trigger", 7000, true));
+        m2.extend([nbr("one_trigger_neighbor", 7000), side("one_trigger_left", 6690)]);
+        let r2 = EolRule { parallel: pe, length: len(true), ..base };
+        assert_eq!(lef58(r2, &m2), vec![Rect::new(1930, 3000, 2070, 3350)], "metal2: max_one only");
+        // metal3: MINLENGTH 0.2 with PARALLELEDGE TWOEDGES.
+        let mut m3 = jog("min_parallel", 2000, true);
+        m3.extend([nbr("min_parallel_neighbor", 2000), side("min_parallel_left", 1690), side("min_parallel_right", 2310)]);
+        let r3 = EolRule { parallel: pe, length: len(false), ..base };
+        assert_eq!(lef58(r3, &m3), vec![Rect::new(1930, 3000, 2070, 3350)], "metal3: min_parallel");
+    }
+
     const WIRE: Rect = Rect { xl: 0, yl: 0, xh: 1000, yh: 140 };
     const BLOCK: Rect = Rect { xl: 1150, yl: -500, xh: 1500, yh: 500 };
     const GAP: Rect = Rect { xl: 1000, yl: 0, xh: 1150, yh: 140 };
