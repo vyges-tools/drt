@@ -521,11 +521,16 @@ fn check_directional_via_access(pin: &Pin<'_>, sh: &Shapes, ap: &AccessPoint, v:
     ok
 }
 
-/// How far the via's lower-layer shape sticks out of the pin: over the overlap's horizontal slices
-/// the x overhang; unless the point is within three widths of the cell's left or right side, also
-/// the y overhang (over vertical slices when there is more than one). No overlap, no overhang.
+/// How far the via's shape on the access point's layer sticks out of the pin: over the overlap's
+/// horizontal slices the x overhang; unless the point is within three widths of the cell's left or
+/// right side, also the y overhang (over vertical slices when there is more than one).
+///
+/// Rules (reference `FlexPA::viaMaxExt`, since the b6cfa691 pin): the via shape measured is the
+/// one on the point's layer (layer 1 for an up via, layer 2 for a down via), not always layer 1;
+/// and a via whose shape has no positive-area overlap with the pin ranks WORST (`i32::MAX`), where
+/// it used to rank first with no overhang.
 pub fn via_max_ext(pin: &Pin<'_>, ap: &AccessPoint, pin_rects: &[Rect], vd: &ViaDef) -> i32 {
-    let bx = shift(vd.layer1_bbox(), ap.point);
+    let bx = shift(if vd.layer1 == ap.layer { vd.layer1_bbox() } else { vd.layer2_bbox() }, ap.point);
     let w = pin.cx.tech.layers[ap.layer].width;
     let side_bound = pin.boundary.is_some_and(|b| ap.point.0 <= b.xl + 3 * w || ap.point.0 >= b.xh - 3 * w);
     let pieces: Vec<Rect> = pin_rects
@@ -536,6 +541,9 @@ pub fn via_max_ext(pin: &Pin<'_>, ap: &AccessPoint, pin_rects: &[Rect], vd: &Via
             (c.xl < c.xh && c.yl < c.yh).then_some(c)
         })
         .collect();
+    if pieces.is_empty() {
+        return i32::MAX;
+    }
     let horizontal = slices(&pieces, false);
     let mut max_ext = 0;
     for r in &horizontal {
@@ -922,5 +930,115 @@ mod tests {
         let rects = [Rect::new(0, 0, 1000, 200)];
         assert_eq!(gen_end_point(&pin, &rects, (500, 100), 2, Access::E), (1000 + 480, 100));
         assert_eq!(gen_end_point(&Pin { is_block: false, ..pin }, &rects, (500, 100), 2, Access::E), (500 + 3 * 170, 100));
+    }
+
+    /// The reference's ViaInPinTest (b6cfa691, OpenROAD #12347), ported. A via is `name` with its
+    /// shapes on l2 (layer 1) and l4 (layer 2) around the point.
+    mod via_in_pin {
+        use super::*;
+
+        fn via(name: &str, below: Rect, above: Rect) -> ViaDef {
+            ViaDef { name: name.into(), is_default: true, layer1: 2, cut: 3, layer2: 4, layer1_figs: vec![below], cut_figs: vec![Rect::new(-50, -50, 50, 50)], layer2_figs: vec![above], cut_class: None }
+        }
+
+        fn sq() -> Rect {
+            Rect::new(-100, -100, 100, 100)
+        }
+
+        /// `viaMaxExt` of `vd` at the origin on `layer` against the one pin rectangle `pin_box`;
+        /// `boundary` is the instance's box (none for a port).
+        fn ext(vd: &ViaDef, layer: usize, pin_box: Rect, boundary: Option<Rect>) -> i32 {
+            let t = tech();
+            let cx = Context::new(&t, &[]);
+            let (c, owner) = (cfg(true), Owner::Net("n".into()));
+            let pin = Pin { cx: &cx, cfg: &c, kind: TermKind::StdCell, is_block: false, boundary, target: &[], owner: &owner, via_target: None, avoid: None };
+            via_max_ext(&pin, &ap((0, 0), layer), &[pin_box], vd)
+        }
+
+        /// Rule: the overhang beyond the pin; a via that only touches the pin (an edge or a corner)
+        /// or misses it has no positive-area overlap and costs `i32::MAX` (it used to cost 0).
+        #[test]
+        fn contact_maximum_extension() {
+            let v = via("via", sq(), sq());
+            for (pin, cost) in [
+                (Rect::new(-100, -100, 100, 100), 0),
+                (Rect::new(-50, -100, 100, 100), 50),
+                (Rect::new(100, -100, 200, 100), i32::MAX),
+                (Rect::new(100, 100, 200, 200), i32::MAX),
+                (Rect::new(200, -100, 300, 100), i32::MAX),
+            ] {
+                assert_eq!(ext(&v, 2, pin, None), cost, "{pin:?}");
+            }
+        }
+
+        /// Rule: a down via (the point on its layer 2) is measured by its layer-2 shape.
+        #[test]
+        fn down_uses_upper_landing() {
+            let v = via("asymmetric", Rect::new(-400, -100, 100, 100), sq());
+            assert_eq!(ext(&v, 4, Rect::new(-100, -100, 100, 100), None), 0);
+            assert_eq!(ext(&v, 4, Rect::new(-50, -100, 100, 100), None), 50);
+        }
+
+        /// Rule: an up via (the point on its layer 1) is measured by its layer-1 shape.
+        #[test]
+        fn up_uses_lower_landing() {
+            let v = via("asymmetric", Rect::new(-400, -100, 100, 100), sq());
+            assert_eq!(ext(&v, 2, Rect::new(-400, -100, -200, 100), None), 300);
+        }
+
+        /// Rule (`filterViaAccess`): where the via must lie in the pin, an edge-only contact
+        /// (cost `i32::MAX` > 0) is rejected.
+        #[test]
+        fn required_enclosure_rejects_edge_contact() {
+            let mut t = crate::gc::tests::tech();
+            t.via_defs.push(via("via", sq(), sq()));
+            let cx = Context::new(&t, &[]);
+            let owner = Owner::Net("n".into());
+            let c = Config { via_in_pin: Some((2, 4)), ..cfg(true) };
+            let pin = Pin { cx: &cx, cfg: &c, kind: TermKind::Io, is_block: false, boundary: None, target: &[], owner: &owner, via_target: None, avoid: None };
+            let sh = shapes(&t, &[(2, Rect::new(100, -100, 300, 100))]);
+            let mut a = ap((0, 0), 2);
+            let mut trace = Some(Vec::new());
+            filter_via_access(&pin, &sh, &mut a, false, &mut trace);
+            assert!(a.vias.is_empty());
+            assert!(trace.unwrap().iter().any(|e| matches!(e, Event::VTry { skip: Some("P"), ext: Some(i32::MAX), .. })));
+        }
+
+        /// Rule (`sortViaDefs` on `viaMaxExt`): an enclosed via first, a partial one next, an
+        /// edge-only contact last.
+        #[test]
+        fn optional_enclosure_ranks_edge_contact_last() {
+            let mut t = crate::gc::tests::tech();
+            t.via_defs.push(via("edge", sq(), sq()));
+            t.via_defs.push(via("partial", Rect::new(50, -100, 250, 100), sq()));
+            t.via_defs.push(via("enclosed", Rect::new(100, -100, 300, 100), sq()));
+            let cx = Context::new(&t, &[]);
+            let (c, owner) = (cfg(true), Owner::Net("n".into()));
+            let pin = Pin { cx: &cx, cfg: &c, kind: TermKind::Io, is_block: false, boundary: None, target: &[], owner: &owner, via_target: None, avoid: None };
+            let mut a = ap((0, 0), 2);
+            a.vias = vec![0, 1, 2];
+            let exts = sort_via_defs(&pin, &mut a, &[Rect::new(100, -100, 300, 100)]);
+            assert_eq!(a.vias, [2, 1, 0]);
+            assert_eq!(exts, [0, 50, i32::MAX]);
+        }
+
+        /// Rule: near the cell's left or right side only the x overhang counts, but an edge-only
+        /// contact is still `i32::MAX`.
+        #[test]
+        fn side_boundary_ignores_only_y_extension() {
+            let v = via("via", sq(), sq());
+            let cell = Some(Rect::new(-1000, -1000, 1000, 1000));
+            let at = |pin: Rect, b| {
+                let t = tech();
+                let cx = Context::new(&t, &[]);
+                let (c, owner) = (cfg(true), Owner::Net("n".into()));
+                let p = Pin { cx: &cx, cfg: &c, kind: TermKind::StdCell, is_block: false, boundary: b, target: &[], owner: &owner, via_target: None, avoid: None };
+                via_max_ext(&p, &ap((-900, 0), 2), &[pin], &v)
+            };
+            assert_eq!(at(Rect::new(-1000, -50, -800, 50), cell), 0);
+            assert_eq!(at(Rect::new(-1000, -50, -800, 50), None), 50);
+            assert_eq!(at(Rect::new(-950, -50, -800, 50), cell), 50);
+            assert_eq!(at(Rect::new(-800, -100, -600, 100), cell), i32::MAX);
+        }
     }
 }
