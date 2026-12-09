@@ -270,18 +270,16 @@ not reach the routes still match the unpatched reference.
   and LEF58 enclosure checks the reference at our pin builds each victim and aggressor box with
   its top taken from its right edge (upstream OpenROAD issue #12198, fixed upstream after our pin).
   This router's boxes are the cuts and metal the marker names, as the fix gives them.
-- **Area patch owner.** See below (upstream OpenROAD issue #12191).
 - **Per-cut-class `MINIMUMCUT`.** The reference's database keeps such a rule with a cut count of 0
   and drops it (upstream OpenROAD issue #12176). This router converts it as the fixed reference
   does, taking the count of the first default via, below then above, whose cut class is named; a
   default via with no cut class is refused.
 
-Area patches, owned where they are: when a net has several pieces in one worker, the unpatched
-reference looks up the piece a minimum-area or `LEF58_AREA` patch belongs to by comparing the
-patch box relative to its origin, not where the patch is, so it usually finds none and drops the
-patch silently (upstream OpenROAD issue #12191). This router follows the fixed reading, by
-decision: the patch goes to the first piece that touches it where it is. A patch still without a
-piece is dropped and counted: the report's `area_patches_dropped_no_owner`, with one
+Area patches, owned where they are: when a net has several pieces in one worker, a minimum-area
+or `LEF58_AREA` patch goes to the first piece with metal on the patch's layer that touches it
+where it is (its boundary shapes, its route shapes, then its pins' shapes), and is written at the
+nearest point of the new path on that layer, or not at all when the path has none there, as the
+reference does since OpenROAD #12310. A patch still without a piece is dropped and counted: the report's `area_patches_dropped_no_owner`, with one
 `DRT-PATCH-DROPPED` warning per run when it is not zero, since a minimum-area marker such a patch
 would have fixed may remain and sign-off DRC must then cover minimum area.
 

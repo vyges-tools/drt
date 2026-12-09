@@ -79,9 +79,8 @@ pub struct Summary {
     /// [`crate::dr::db::lef58_not_checked`]).
     pub lef58_not_checked: Vec<crate::dr::db::UnparsedProperty>,
     /// Minimum-area and LEF58_AREA patches dropped for want of a worker net, over every worker
-    /// and iteration. The unpatched reference drops many silently, looking the owner up by the
-    /// origin-relative box (OpenROAD issue #12191); this router looks it up where the patch is,
-    /// as the reference fixed for that issue does (divergence D4), so the count should be 0.
+    /// and iteration. The reference drops them silently; the owner is looked up where the patch is,
+    /// on its layer (OpenROAD #12310, which fixed issue #12191), so the count should be 0.
     pub area_patches_dropped_no_owner: usize,
     /// The run stopped before pin access because no net of the block has two or more terminals
     /// (the reference's DRT-0040): nothing was routed and the database is as it was read.
@@ -1470,6 +1469,7 @@ fn run_queue(cx: &DrCtx<'_>, pv: &PaView, cw: &mut CostWorker<'_, '_>, nets: &[D
         is_supply: &is_supply,
         inst_index: &inst_idx,
         fixed: &fixed,
+        pin_shapes: &|k| cx.term_shapes(&t.term_fixed[k]),
         ndr_spacing: &ndr_spacing,
         max_ndr_spacing: &max_ndr,
         marker_decay: args.decay,
@@ -1526,6 +1526,11 @@ fn run_queue(cx: &DrCtx<'_>, pv: &PaView, cw: &mut CostWorker<'_, '_>, nets: &[D
             // A check patch joins the net's route (and marks it modified).
             Event::Patch { net, fig, .. } => {
                 last.entry(net).or_insert_with(|| nets[net].route.clone()).push(fig);
+                kept.insert(net);
+            }
+            // A skipped patch still marks its net modified.
+            Event::PatchSkipped { net } => {
+                last.entry(net).or_insert_with(|| nets[net].route.clone());
                 kept.insert(net);
             }
             // A swap changes the net's figures; only a clean check keeps the net.
