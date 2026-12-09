@@ -445,11 +445,9 @@ pub struct EolRule {
 /// edges beside it are at least (`max` false) or at most (`max` true) `length` long, on BOTH sides
 /// with `two_sides`, else on either.
 ///
-/// ⛔ **A DIVERGENCE from the reference, by decision (drt divergence register D8).** The reference's
-/// io passes PARALLELEDGE's TWOEDGES flag as TWOSIDES (`isTwoEdgesValid()`), so `MINLENGTH l
-/// TWOSIDES` is judged one-sided unless the rule also says TWOEDGES (upstream OpenROAD issue
-/// #12181). This router reads TWOSIDES as written, as the patched reference does
-/// (internal patch 0001).
+/// Upstream rule (io `setRoutingLayerProperties`, since the b6cfa691 pin, OpenROAD #12502 fixing
+/// issue #12181): TWOSIDES is the rule's own flag (`isTwoSidesValid()`). Our earlier divergence
+/// (register D8, internal patch 0001) is now a transcription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EolLength {
     pub max: bool,
@@ -1559,10 +1557,8 @@ pub mod read {
     }
 
     /// io's MINLENGTH / MAXLENGTH of LEF58 end-of-line rule `k` (MINLENGTH when the database
-    /// holds both), with TWOSIDES AS WRITTEN (`isTwoSidesValid()`). ⛔ Diverges from the
-    /// reference by decision (register D8): its io passes PARALLELEDGE's TWOEDGES flag
-    /// (`isTwoEdgesValid()`) here, upstream OpenROAD issue #12181; we follow the patched reference
-    /// (internal patch 0001).
+    /// holds both), with TWOSIDES AS WRITTEN (`isTwoSidesValid()`), as the reference's io reads
+    /// it since the b6cfa691 pin (OpenROAD #12502).
     pub fn lef58_eol_length(db: &Db, layer: &str, k: usize) -> Option<EolLength> {
         let two_sides = db.spacingeolrule_is_two_sides_valid(layer, k);
         if db.spacingeolrule_is_min_length_valid(layer, k) {

@@ -252,9 +252,6 @@ reference misreads a rule, this router follows the rule as written instead. Each
 is correlated against the reference patched with the fix (a named build), and on every case it does
 not reach the routes still match the unpatched reference.
 
-- **End-of-line `MINLENGTH` / `MAXLENGTH` `TWOSIDES`.** The reference takes TWOSIDES from
-  PARALLELEDGE's `TWOEDGES`, so `MINLENGTH l TWOSIDES` is judged on one side unless the rule also
-  says `TWOEDGES` (upstream OpenROAD issue #12181). This router reads TWOSIDES as written.
 - **End-of-line `SAMEMASK` `WITHIN`.** The reference reads a `SAMEMASK` end-of-line rule's `WITHIN`
   as 0, so a line end just past a neighbour's corner is not held to the rule (upstream OpenROAD
   issue #12182). This router reads `WITHIN` as written. Like the reference, it holds the rule on

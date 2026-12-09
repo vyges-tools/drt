@@ -1954,10 +1954,8 @@ impl<'a> Worker<'a> {
 
     /// `checkMetalEndOfLine_eol_hasMinMaxLength`, last in `qualifiesAsEol`: with MINLENGTH (or
     /// MAXLENGTH) the line end counts only when the edges before and after it are at least (at
-    /// most) that long — both with TWOSIDES, either without. ⛔ TWOSIDES is the rule's own flag
-    /// here, a divergence by decision (drt divergence register D8): the reference's io hands it
-    /// PARALLELEDGE's TWOEDGES instead (upstream OpenROAD issue #12181); we follow the patched
-    /// reference (internal patch 0001).
+    /// most) that long — both with TWOSIDES, either without. TWOSIDES is the rule's own flag, as
+    /// the reference's io hands it since the b6cfa691 pin (OpenROAD #12502).
     fn eol_has_min_max_length(&self, layer: usize, k: usize, r: &EolRule) -> bool {
         let Some(m) = r.length else { return true };
         let segs = &self.segs[layer];
@@ -5123,10 +5121,8 @@ mod eol_tests {
 
     // Rule (`checkMetalEndOfLine_eol_hasMinMaxLength`, last in `qualifiesAsEol`): with MINLENGTH
     // (MAXLENGTH) a line end counts only when the edges before and after it are at least (at most)
-    // the length: both with TWOSIDES, either without. ⛔ DIVERGENCE by decision (drt divergence
-    // register D8, upstream OpenROAD issue #12181, internal patch 0001): the
-    // upstream rule takes TWOSIDES from PARALLELEDGE's TWOEDGES; ours (the patched reference's)
-    // takes the rule's own TWOSIDES, which this check then reads unchanged.
+    // the length: both with TWOSIDES, either without. TWOSIDES is the rule's own (OpenROAD #12502,
+    // in the b6cfa691 pin), which this check then reads unchanged.
     // Here `a`'s end at x 1000 has a 400-long edge below it (a step at x 600) and 1000 above.
     #[test]
     fn min_and_max_length_test_the_edges_beside_the_end_on_one_or_both_sides() {

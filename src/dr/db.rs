@@ -923,11 +923,11 @@ mod skipped_rule_tests {
         assert_eq!(skipped.iter().map(|s| s.clause).collect::<Vec<_>>(), ["TONOTCHLENGTH"]);
     }
 
-    /// ⛔ DIVERGENCE by decision (drt divergence register D8, upstream OpenROAD issue #12181,
-    /// internal patch 0001). Upstream rule (io `setRoutingLayerProperties`):
-    /// MINLENGTH / MAXLENGTH is kept with `isTwoEdgesValid()` (PARALLELEDGE's TWOEDGES) as its
-    /// TWOSIDES. Our rule (the patched reference's): TWOSIDES as written (`isTwoSidesValid()`).
-    /// The rule is checked, not refused; MINLENGTH wins when the database holds both.
+    /// Upstream rule (io `setRoutingLayerProperties`, since the b6cfa691 pin, OpenROAD #12502
+    /// fixing issue #12181; retires divergence D8's TWOSIDES half and internal patch 0001):
+    /// MINLENGTH / MAXLENGTH is kept with TWOSIDES as written (`isTwoSidesValid()`), not
+    /// PARALLELEDGE's TWOEDGES. The rule is checked, not refused; MINLENGTH wins when the database
+    /// holds both.
     #[test]
     fn min_and_max_length_are_checked_with_twosides_as_written() {
         use crate::tech::EolLength;
