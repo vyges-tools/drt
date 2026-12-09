@@ -1368,10 +1368,21 @@ pub fn init_edges(tech: &crate::tech::Tech, defaults: &[Option<usize>], cfg: &Gr
 }
 
 /// The margin around a worker's route box (MTSAFEDIST): 2000, or when larger the largest spacing
-/// any non-default rule sets on any layer (io `setNDRs`) or the largest LENGTH … WITHIN distance of
-/// a converted LEF58 minimum-cut rule (io `convertLef58MinCutConstraints`).
-pub fn mt_safe_dist(tech: &crate::tech::Tech, ndrs: &[&crate::dr::rules::NdrRule]) -> i32 {
-    ndrs.iter().flat_map(|n| n.spacings.iter().copied()).chain(tech.layers.iter().map(|l| l.mt_safe_dist)).fold(2000, i32::max)
+/// any non-default rule sets on a routing layer at or below the top routing layer (io `setNDRs`),
+/// or the largest LENGTH … WITHIN distance of a converted LEF58 minimum-cut rule (io
+/// `convertLef58MinCutConstraints`, not limited by layer).
+///
+/// Rule (reference io `setNDRs`, since the b6cfa691 pin): only routing layers whose number is at
+/// most TOP_ROUTING_LAYER grow the margin; a non-default spacing on a layer above it never applies
+/// to a routed shape (the via stack to a pin up there uses the default rule). Layers below the
+/// bottom routing layer still count, since pin access puts vias there. NDR spacings are held by
+/// routing index z, the layer `2 * (z + 1)`.
+pub fn mt_safe_dist(tech: &crate::tech::Tech, ndrs: &[&crate::dr::rules::NdrRule], top_routing_layer: usize) -> i32 {
+    let routable = |z: usize| 2 * (z + 1) <= top_routing_layer;
+    ndrs.iter()
+        .flat_map(|n| n.spacings.iter().enumerate().filter(|&(z, _)| routable(z)).map(|(_, &s)| s))
+        .chain(tech.layers.iter().map(|l| l.mt_safe_dist))
+        .fold(2000, i32::max)
 }
 
 /// Each net's committed shapes placed on the worker's grid: a wire's ends (clamped into the
@@ -1605,5 +1616,56 @@ mod tests {
             nets[0].pins[0].patterns[0].begin_area
         };
         assert_eq!((area(false), area(true)), (4200 + 45000, 4200 + 35700));
+    }
+
+    /// The reference's NdrSafeDistTest (parserTest, b6cfa691), ported. Layers: m1 = 2, m2 = 4,
+    /// m3 = 6 (routing), cuts between; one non-default rule. Rule (io `setNDRs`): a routing layer
+    /// above TOP_ROUTING_LAYER never grows the worker margin; the top layer itself and the layers
+    /// below the bottom routing layer do; a spacing below the default keeps the default.
+    mod ndr_safe_dist {
+        use super::*;
+        use crate::dr::rules::NdrRule;
+
+        const DEFAULT: i32 = 2000;
+
+        fn tech() -> Tech {
+            let routing = || Layer { kind: LayerKind::Routing, ..Default::default() };
+            let cut = || Layer { kind: LayerKind::Cut, ..Default::default() };
+            Tech { layers: vec![Layer::default(), cut(), routing(), cut(), routing(), cut(), routing()], ..Default::default() }
+        }
+
+        /// One rule with `(layer, spacing)` pairs; NDR spacings are held by routing index z.
+        fn safe_dist(spacings: &[(usize, i32)], top: usize) -> i32 {
+            let mut n = NdrRule { name: "ndr".into(), widths: vec![0; 3], spacings: vec![0; 3], vias: vec![Vec::new(); 3] };
+            for &(l, s) in spacings {
+                n.spacings[l / 2 - 1] = s;
+            }
+            mt_safe_dist(&tech(), &[&n], top)
+        }
+
+        #[test]
+        fn ignore_spacing_above_top_routing_layer() {
+            assert_eq!(safe_dist(&[(6, 5 * DEFAULT)], 4), DEFAULT);
+        }
+
+        #[test]
+        fn use_spacing_on_top_routing_layer() {
+            assert_eq!(safe_dist(&[(4, 2 * DEFAULT), (6, 5 * DEFAULT)], 4), 2 * DEFAULT);
+        }
+
+        #[test]
+        fn use_spacing_below_bottom_routing_layer() {
+            assert_eq!(safe_dist(&[(2, 3 * DEFAULT)], 4), 3 * DEFAULT);
+        }
+
+        #[test]
+        fn use_spacing_when_top_routing_layer_is_raised() {
+            assert_eq!(safe_dist(&[(6, 5 * DEFAULT)], 6), 5 * DEFAULT);
+        }
+
+        #[test]
+        fn keep_default_for_small_spacing() {
+            assert_eq!(safe_dist(&[(4, DEFAULT / 2)], 4), DEFAULT);
+        }
     }
 }

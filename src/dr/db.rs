@@ -1228,7 +1228,7 @@ mod skipped_rule_tests {
             [rule(4, 600, None, None, Some((700, 3500))), rule(2, 200, None, None, None), rule(3, 300, Some(100), Some(true), None), rule(2, 400, None, Some(false), Some((500, 2500)))]
         );
         assert_eq!(tech.layers[m1].mt_safe_dist, 2500);
-        assert_eq!(crate::dr::drw::mt_safe_dist(&tech, &[]), 2500);
+        assert_eq!(crate::dr::drw::mt_safe_dist(&tech, &[], tech.top_routing_layer()), 2500);
         assert_eq!(tech.layers[tech.layer_num("M2").expect("M2")].min_cuts, []);
     }
 

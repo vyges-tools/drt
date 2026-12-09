@@ -1008,7 +1008,7 @@ fn search_repair(cx: &DrCtx<'_>, routes: &mut DesignRoutes, flow_state: &mut Flo
     // the nets near them.
     let ripup_all = matches!(args.ripup, RipUp::All | RipUp::Incr);
     let tech = &cx.p.tech;
-    let mt = mt_safe_dist(tech, &cx.d.ndrs.iter().collect::<Vec<_>>());
+    let mt = mt_safe_dist(tech, &cx.d.ndrs.iter().collect::<Vec<_>>(), cx.d.cfg.top_routing_layer);
     let batches: Vec<Vec<WorkerBoxes>> = match flow {
         Flow::Optimization => worker_batches(worker_groups(&cx.g.grid, args.size, args.offset, mt, 500), BATCH_SIZE),
         Flow::Guides => {
@@ -1214,7 +1214,7 @@ fn via_swap_workers(cx: &DrCtx<'_>, routes: &mut DesignRoutes, merged: &[Rect], 
         }
         None => &cx.pv,
     };
-    let mt = mt_safe_dist(tech, &cx.d.ndrs.iter().collect::<Vec<_>>());
+    let mt = mt_safe_dist(tech, &cx.d.ndrs.iter().collect::<Vec<_>>(), cx.d.cfg.top_routing_layer);
     let bloat = |r: &Rect, k: i32| Rect { xl: r.xl - k, yl: r.yl - k, xh: r.xh + k, yh: r.yh + k };
     // `FlexDRWorker`'s defaults: maze end 1, the shape and marker costs, no fixed-shape cost, no
     // decay, guides not followed.
