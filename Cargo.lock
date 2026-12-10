@@ -512,7 +512,7 @@ source = "git+https://github.com/vyges-tools/geom?branch=main#5f9e382cde5c8eb963
 [[package]]
 name = "vyges-layout"
 version = "0.1.56"
-source = "git+https://github.com/vyges-tools/layout?branch=main#a8c141d3f6e335d2cef032d1a7d8e4ebb924c3d7"
+source = "git+https://github.com/vyges-tools/layout?branch=main#33d9931fcc63637e2d276a4597d45da38f3f2be3"
 dependencies = [
  "miniz_oxide",
  "vyges-geom",
@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "vyges-loom"
 version = "0.1.56"
-source = "git+https://github.com/vyges-tools/loom?branch=repin-b6cfa691#6c36922ec40d1c02e471cae7f175a4b312ed3e8a"
+source = "git+https://github.com/vyges-tools/loom?branch=main#58e2aec2db9d26774ae00c546323b052f3c0ef94"
 dependencies = [
  "miniz_oxide",
  "regex",
