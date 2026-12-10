@@ -45,6 +45,9 @@ pub struct DesignInst {
     pub unique: UniqueInst,
     pub class: MasterClass,
     pub is_block: bool,
+    /// A PAD or BLOCK master (`odb::isPadOrMacro`; a RING is neither): its pins prefer the
+    /// access points at the cell edge they lie on ([`edge_pref_points`]).
+    pub pad_or_macro: bool,
     pub transform: Transform,
     /// Per master terminal: its net, if any.
     pub nets: Vec<Option<String>>,
@@ -102,6 +105,12 @@ pub struct PinAccess {
     pub port_aps: Vec<Vec<Vec<AccessPoint>>>,
     /// The instance rows the pattern search ran over (the reference's groups).
     pub rows: usize,
+    /// Per layer, whether it is a routing layer (the edge a pad or macro pin lies on is voted by
+    /// its routing-layer shapes).
+    pub routing_layers: Vec<bool>,
+    /// The top routing layer: detailed routing skips access points above it, and so does the
+    /// edge preference.
+    pub top_routing_layer: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,7 +296,8 @@ pub fn pin_access_with(tech: &Tech, tracks: &[TrackPattern], cfg: &Config, maste
     let reps = classes.iter().map(|c| c.insts[0]).collect();
     let insts_set = order.iter().map(|&k| members[k]).collect();
     let pa_idx = master_indices(&classes);
-    Ok(PinAccess { classes, reps, class_of, pa_idx, insts_set, class_aps, patterns, picks, port_aps, rows: rows.len() })
+    let routing_layers = tech.layers.iter().map(|l| l.kind == crate::tech::LayerKind::Routing).collect();
+    Ok(PinAccess { classes, reps, class_of, pa_idx, insts_set, class_aps, patterns, picks, port_aps, rows: rows.len(), routing_layers, top_routing_layer: cfg.top_routing_layer })
 }
 
 /// Per class, its pin-access index on its master: the number of EARLIER classes of the same
@@ -377,8 +387,10 @@ pub fn write_plan(masters: &HashMap<String, Master>, insts: &[DesignInst], ports
             if inst.nets[t].is_none() {
                 continue;
             }
+            let edge = if inst.pad_or_macro { pa.edge_pref_points(insts, masters, i, t) } else { Vec::new() };
             for p in 0..term.pins.len() {
                 let key = match (pick, class.routes[t]) {
+                    _ if inst.pad_or_macro && class.routes[t] => edge[p].map(|a| (c, t, p, a)),
                     (Some(pick), true) => pa.patterns[c][pick].aps[first + p].map(|(_, a)| (c, t, p, a)),
                     _ => None,
                 };
@@ -401,6 +413,9 @@ impl PinAccess {
     /// An instance terminal's preferred points, per pin, relative to the instance's location, as
     /// `(point, layer)` — none unless it is on a net and its class routes the terminal.
     pub fn pref_access_points(&self, insts: &[DesignInst], masters: &HashMap<String, Master>, inst: usize, t: usize) -> Vec<Option<((i32, i32), usize)>> {
+        if insts[inst].pad_or_macro {
+            return self.edge_pref_access_points(insts, masters, inst, t);
+        }
         let Some(pick) = self.picks[inst] else { return Vec::new() };
         if insts[inst].nets[t].is_none() {
             return Vec::new();
@@ -426,6 +441,38 @@ impl PinAccess {
             .collect()
     }
 
+    /// `setEdgePrefAccessPoints` for a pad or macro instance's terminal: per pin, the index (among
+    /// its class's points for that pin) of its preferred point at the cell edge the terminal lies
+    /// on ([`edge_pref_points`]); empty when the terminal is not on a net or its class does not
+    /// route it (every slot none).
+    pub fn edge_pref_points(&self, insts: &[DesignInst], masters: &HashMap<String, Master>, inst: usize, t: usize) -> Vec<Option<usize>> {
+        let c = self.class_of[inst];
+        if insts[inst].nets[t].is_none() || !self.classes[c].routes[t] {
+            return Vec::new();
+        }
+        let d = &insts[inst];
+        let term = &masters[&d.unique.master].terms[t];
+        let boxes: Vec<Rect> = term.pins.iter().flat_map(|p| p.shapes.iter()).filter(|&&(l, _)| self.routing_layers.get(l).copied().unwrap_or(false)).map(|&(_, r)| d.transform.apply(r)).collect();
+        let edge = crate::pin_geometry::find_pin_edge(d.unique.bbox, &boxes);
+        edge_pref_points(edge, &self.class_aps[c][t], self.top_routing_layer)
+    }
+
+    /// [`Self::edge_pref_points`] as the preferred points [`Self::pref_access_points`] returns.
+    fn edge_pref_access_points(&self, insts: &[DesignInst], masters: &HashMap<String, Master>, inst: usize, t: usize) -> Vec<Option<((i32, i32), usize)>> {
+        let c = self.class_of[inst];
+        let rep = &insts[self.reps[c]];
+        self.edge_pref_points(insts, masters, inst, t)
+            .into_iter()
+            .enumerate()
+            .map(|(p, a)| {
+                a.map(|a| {
+                    let ap = &self.class_aps[c][t][p][a];
+                    ((ap.point.0 - rep.unique.location.0, ap.point.1 - rep.unique.location.1), ap.layer)
+                })
+            })
+            .collect()
+    }
+
     /// The (terminal, pin) of a class's `k`-th pattern pin.
     fn pattern_pin(&self, master: &Master, class: &UniqueClass, k: usize) -> (usize, usize) {
         let mut n = 0;
@@ -440,6 +487,22 @@ impl PinAccess {
         }
         unreachable!("a pattern pin of the class")
     }
+}
+
+/// The edge preference over one terminal's pins (`pins[p]`: pin `p`'s access points, in order):
+/// the largest coordinate toward `edge` over every pin's points at or below the top routing
+/// layer; then per pin, its FIRST such point at that coordinate, or none.
+///
+/// Upstream rule (`FlexPA::setEdgePrefAccessPoints`, since OpenROAD #12534): a pad or macro pin
+/// prefers the access point nearest the cell edge it lies on, where global routing connects it;
+/// the nearest is taken over the whole terminal, so a pin whose points all lie farther from the
+/// edge than another pin's gets none, and points above the top routing layer (which detailed
+/// routing ignores) never count. Before the rule a pad or macro pin had no preferred point.
+pub fn edge_pref_points(edge: crate::pin_geometry::PinEdge, pins: &[Vec<AccessPoint>], top_routing_layer: usize) -> Vec<Option<usize>> {
+    let toward = |a: &AccessPoint| crate::pin_geometry::coordinate_toward_edge(edge, a.point);
+    let routable = |a: &&AccessPoint| a.layer <= top_routing_layer;
+    let closest = pins.iter().flatten().filter(routable).map(toward).max();
+    pins.iter().map(|aps| closest.and_then(|c| aps.iter().position(|a| a.layer <= top_routing_layer && toward(a) == c))).collect()
 }
 
 #[cfg(test)]
@@ -460,6 +523,7 @@ mod tests {
             unique: UniqueInst { master: "m".into(), orient: "R0".into(), location: (x, 0), bbox: Rect::new(x, 0, x + 1000, 1000), routes: vec![false, net.is_some()], ndr_no_taper: false },
             class: MasterClass::StdCell,
             is_block: false,
+            pad_or_macro: false,
             transform: Transform { orient: "R0".into(), origin: (x, 0) },
             nets: vec![None, net.map(String::from)],
             target: vec![],
@@ -479,6 +543,8 @@ mod tests {
             picks: vec![Some(0), Some(0)],
             port_aps: vec![],
             rows: 1,
+            routing_layers: vec![false, false, true, false, true],
+            top_routing_layer: 4,
         };
         (masters, insts, pa)
     }
@@ -538,6 +604,37 @@ mod tests {
         let ops = write_plan(&masters, &insts, &ports, &pa);
         let written: Vec<&str> = ops.iter().filter_map(|o| if let WriteOp::AddPortPoint { port, .. } = o { Some(port.as_str()) } else { None }).collect();
         assert_eq!(written, vec!["one"]);
+    }
+
+    /// Rule (`setEdgePrefAccessPoints`, OpenROAD #12534): the coordinate toward the edge is maxed
+    /// over the WHOLE terminal's points at or below the top routing layer; each pin takes its first
+    /// point at that coordinate, and a pin with none there gets no preferred point. Here the edge
+    /// is south (smaller y is nearer): pin 0's second point (y 50) wins; pin 1's y-50 point is on
+    /// layer 6, above the top routing layer 4, so it neither counts nor is taken.
+    #[test]
+    fn a_pad_pin_prefers_its_point_nearest_the_edge_over_the_whole_terminal() {
+        let ap = |x: i32, y: i32, layer: usize| AccessPoint { point: (x, y), layer, lower: ApType::OnGrid, upper: ApType::OnGrid, access: [false; 6], allow_via: true, vias: vec![] };
+        let pins = vec![vec![ap(0, 100, 2), ap(10, 50, 2), ap(20, 50, 4)], vec![ap(0, 50, 6), ap(0, 300, 2)]];
+        use crate::pin_geometry::PinEdge;
+        assert_eq!(edge_pref_points(PinEdge::South, &pins, 4), vec![Some(1), None]);
+        assert_eq!(edge_pref_points(PinEdge::North, &pins, 4), vec![None, Some(1)]);
+        assert_eq!(edge_pref_points(PinEdge::South, &pins, 6), vec![Some(1), Some(0)], "layer 6 counts once it is routable: both pins reach y 50");
+        assert_eq!(edge_pref_points(PinEdge::South, &[vec![ap(0, 0, 6)]], 4), vec![None], "no routable point: none");
+    }
+
+    /// Rule (`setEdgePrefAccessPoints` then the writer, OpenROAD #12534): a pad or macro instance,
+    /// which is in no row and has no pattern, still gets a preferred point on each routed,
+    /// connected terminal (its edge point); before the rule it got none.
+    #[test]
+    fn a_pad_instance_outside_the_rows_gets_its_edge_point() {
+        let (masters, mut insts, mut pa) = fixture();
+        insts[0].pad_or_macro = true;
+        pa.picks = vec![None, None];
+        assert_eq!(pa.pref_access_points(&insts, &masters, 0, 1), vec![Some(((50, 40), 2))]);
+        assert!(pa.pref_access_points(&insts, &masters, 0, 0).is_empty(), "the unrouted supply");
+        let ops = write_plan(&masters, &insts, &[], &pa);
+        let prefs: Vec<(&str, &str, Option<ClassApKey>)> = ops.iter().filter_map(|o| if let WriteOp::SetPref { inst, term, key, .. } = o { Some((inst.as_str(), term.as_str(), *key)) } else { None }).collect();
+        assert_eq!(prefs, vec![("u0", "A", Some((0, 1, 0, 0)))]);
     }
 
     /// A terminal without a net gets no preferred point, though its class routes it.

@@ -1687,6 +1687,7 @@ mod tests {
             unique: UniqueInst { master: "m".into(), orient: "R0".into(), location: (0, 0), bbox: Rect::new(0, 0, 1000, 1000), routes: vec![a.is_some(), b.is_some()], ndr_no_taper: false },
             class: MasterClass::StdCell,
             is_block: false,
+            pad_or_macro: false,
             transform: Transform { orient: "R0".into(), origin: (0, 0) },
             nets: vec![a.map(String::from), b.map(String::from)],
             target: vec![],

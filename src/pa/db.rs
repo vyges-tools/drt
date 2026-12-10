@@ -65,6 +65,7 @@ pub fn read_design(db: &Db, tech: &Tech, top_routing_layer: usize) -> Res<Design
             name,
             class,
             is_block: mtype.starts_with("BLOCK"),
+            pad_or_macro: crate::pin_geometry::is_pad_or_macro(&mtype),
             transform,
             nets,
             target,

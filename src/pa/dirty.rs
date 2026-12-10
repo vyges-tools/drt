@@ -440,6 +440,7 @@ mod tests {
             unique: UniqueInst { master: "m".into(), orient: "R0".into(), location: (x, 0), bbox: Rect::new(x, 0, x + 2000, 2000), routes: vec![true], ndr_no_taper: false },
             class: MasterClass::StdCell,
             is_block: false,
+            pad_or_macro: false,
             transform: Transform { orient: "R0".into(), origin: (x, 0) },
             nets: vec![Some("n".into())],
             // The pin, and an obstruction 200 to either side of it (the bar runs into them).
