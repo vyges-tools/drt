@@ -372,7 +372,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
             }
             events.push(Event::SwapCheck { net: i, markers: m.len() });
             if m.is_empty() {
-                events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[]));
+                events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[], &mut pending));
             } else {
                 let next = Entry { block: Block::Net(i), num_reroute: e.num_reroute + 1, do_route: false, checking: None };
                 events.push(Event::Push { block: next.block.clone(), num_reroute: next.num_reroute, do_route: false, checking: None });
@@ -411,8 +411,10 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
                 state[i].figs = figs.clone();
                 did_route = true;
                 let owner = Owner::Net((q.name)(i));
-                let (route, taper) = owner_route(q, nets, &state, &owner);
-                gw.replace_route(&owner, &route, &taper);
+                // `updateDRNet(net)` then `main()`: its check update applied with any still
+                // pending (a patch dropped by the last write-back), once per design net, by id.
+                pending.push(i);
+                flush_pending(&mut gw, q, nets, &state, &mut pending);
                 if gc_dump {
                     events.push(Event::Gc(format!("gcupd|{}", owner_tag(&owner)) + &gw.dump(&owner)));
                 }
@@ -428,7 +430,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
                 crate::dr::route::edge_watch(w, "after-check-eol");
                 // The patches go to the net at the point of its paths nearest each.
                 let points: Vec<(i32, i32, usize)> = searches.iter().flat_map(|s| s.path.iter()).map(|m| (w.g.xs[m.0 as usize], w.g.ys[m.1 as usize], w.g.zs[m.2 as usize])).collect();
-                let written = write_gc_patches(q, &mut state, &mut rq, &pw, &points);
+                let written = write_gc_patches(q, &mut state, &mut rq, &pw, &points, &mut pending);
                 crate::dr::route::edge_watch(w, "after-write-patches");
                 checked.insert(Block::Owner(owner.clone()), (gc_version, m.len()));
                 last_markers = m.len();
@@ -449,6 +451,8 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
                     }
                     Block::Owner(o) => o.clone(),
                 };
+                // `main()` applies the pending check updates first (`updateGCWorker`).
+                flush_pending(&mut gw, q, nets, &state, &mut pending);
                 let m = check(&mut gw, &owner);
                 checked.insert(b.clone(), (gc_version, m.len()));
                 last_markers = m.len();
@@ -514,7 +518,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
         events.push(Event::AreaPatchesDropped(dropped));
     }
     events.push(Event::Final { markers: m, patches: pw.iter().map(|(_, p)| p.clone()).collect() });
-    events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[]));
+    events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[], &mut pending));
     events
 }
 
@@ -985,7 +989,7 @@ fn move_to_nearest(layer: usize, origin: (i32, i32), offset: Rect, points: &[(i3
         }
     }
     let c = c?;
-    Some((c, Rect::new(origin.0 - c.0 + offset.xl, origin.1 - c.1 + offset.yl, origin.0 - c.0 + offset.xh, origin.1 - c.1 + offset.yh)))
+    Some((c, moved_offset(origin, offset, c)))
 }
 
 /// `updateGCWorker` after the patch pass: each patched net (by id) rebuilt from its worker nets'
@@ -1011,12 +1015,26 @@ fn update_patched(gw: &mut Worker<'_>, q: &QueueCtx<'_>, nets: &[DrNet], state: 
 
 /// `writeGCPatchesToDRWorker`: each patch's worker net marked modified, then the patch onto its
 /// route (and region query); with path points, its origin moved to the nearest on its layer (the
-/// first of equals) and its box kept, or the patch skipped when none is on its layer
-/// ([`move_to_nearest`]; the net stays modified, [`Event::PatchSkipped`]).
-fn write_gc_patches(q: &QueueCtx<'_>, state: &mut [NetState], rq: &mut RouteRq, pw: &[(usize, PatchWire)], points: &[(i32, i32, usize)]) -> Vec<Event> {
+/// first of equals) and its box kept ([`move_to_nearest`]), else to the nearest via of the net
+/// with metal on its layer ([`nearest_via_origin`]), else the patch skipped (the net stays
+/// modified, [`Event::PatchSkipped`]) and the net's check update made pending, since the check
+/// already merged the patch into its own copy of the net.
+fn write_gc_patches(q: &QueueCtx<'_>, state: &mut [NetState], rq: &mut RouteRq, pw: &[(usize, PatchWire)], points: &[(i32, i32, usize)], pending: &mut Vec<usize>) -> Vec<Event> {
     let mut out = Vec::new();
     for (ni, p) in pw {
-        let Some((origin, offset)) = move_to_nearest(p.layer, p.origin, p.offset, points) else {
+        let moved = move_to_nearest(p.layer, p.origin, p.offset, points).or_else(|| {
+            let vias: Vec<((i32, i32), usize, usize)> = state[*ni]
+                .figs
+                .iter()
+                .filter_map(|f| match *f {
+                    DrFig::Via { via, origin, .. } => Some((origin, q.mcfg.tech.via_defs[via].layer1, q.mcfg.tech.via_defs[via].layer2)),
+                    _ => None,
+                })
+                .collect();
+            nearest_via_origin(p.layer, p.origin, &vias).map(|c| (c, moved_offset(p.origin, p.offset, c)))
+        });
+        let Some((origin, offset)) = moved else {
+            pending.push(*ni);
             out.push(Event::PatchSkipped { net: *ni });
             continue;
         };
@@ -1026,6 +1044,33 @@ fn write_gc_patches(q: &QueueCtx<'_>, state: &mut [NetState], rq: &mut RouteRq, 
         out.push(Event::Patch { net: *ni, fig, valid: points.len() });
     }
     out
+}
+
+/// A patch box moved with its origin from `origin` to `c`, so it stays where it was.
+fn moved_offset(origin: (i32, i32), offset: Rect, c: (i32, i32)) -> Rect {
+    Rect::new(origin.0 - c.0 + offset.xl, origin.1 - c.1 + offset.yl, origin.0 - c.0 + offset.xh, origin.1 - c.1 + offset.yh)
+}
+
+/// The origin nearest `origin` (squared distance, the first of equals) among a net's route vias
+/// `(origin, layer1, layer2)`, in route order, that have metal on `layer`.
+///
+/// Upstream rule (`writeGCPatchesToDRWorker`, since OpenROAD #12624): a via stack has path
+/// points only at its two ends, so a patch on a layer in between, which has no path point on its
+/// layer, goes to the nearest such via; only with none is it dropped.
+fn nearest_via_origin(layer: usize, origin: (i32, i32), vias: &[((i32, i32), usize, usize)]) -> Option<(i32, i32)> {
+    let d2 = |a: (i32, i32)| (i64::from(a.0) - i64::from(origin.0)).pow(2) + (i64::from(a.1) - i64::from(origin.1)).pow(2);
+    let mut best = i64::MAX;
+    let mut c = None;
+    for &(o, l1, l2) in vias {
+        if l1 != layer && l2 != layer {
+            continue;
+        }
+        if d2(o) < best {
+            best = d2(o);
+            c = Some(o);
+        }
+    }
+    c
 }
 
 /// The check on one owner, against everything the check holds.
@@ -1599,6 +1644,21 @@ mod tests {
         let pts = [(99, 100, 4), (130, 100, 2), (100, 101, 3)];
         assert_eq!(move_to_nearest(2, (100, 100), Rect::new(0, -5, 20, 5), &pts), Some(((130, 100), Rect::new(-30, -5, -10, 5))));
         assert_eq!(move_to_nearest(2, (100, 100), Rect::new(0, -5, 20, 5), &[(99, 100, 4), (100, 101, 3)]), None);
+    }
+
+    /// Upstream rule (`writeGCPatchesToDRWorker`, since OpenROAD #12624): a patch with path points
+    /// but none on its layer — the middle layer of a via stack, whose path points sit at its two
+    /// ends — goes to the nearest via of its net with metal on that layer (squared distance, the
+    /// first of equals in route order), its box kept in place; a via without metal on the layer is
+    /// passed over however near, and with no such via the patch is dropped (`None`). Before the
+    /// rule every such patch was dropped.
+    #[test]
+    fn a_patch_with_no_path_point_on_its_layer_goes_to_the_nearest_via_with_metal_there() {
+        let vias = [((90, 0), 6, 8), ((300, 0), 2, 4), ((100, 0), 4, 6), ((0, 100), 2, 4)];
+        assert_eq!(move_to_nearest(4, (0, 0), Rect::new(0, -5, 20, 5), &[(0, 0, 2), (500, 0, 6)]), None, "no path point on layer 4");
+        assert_eq!(nearest_via_origin(4, (0, 0), &vias), Some((100, 0)), "the 6-8 via is nearer but has no layer-4 metal; of the two at 100 the first");
+        assert_eq!(nearest_via_origin(4, (0, 0), &vias[..1]), None, "no via with layer-4 metal: dropped");
+        assert_eq!(moved_offset((0, 0), Rect::new(0, -5, 20, 5), (100, 0)), Rect::new(-100, -5, -80, 5));
     }
 
     // Rule: a marker cost decays as an integer times a 32-bit float factor, truncated — 10 × 0.95
