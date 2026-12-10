@@ -1050,15 +1050,25 @@ impl CostWorker<'_, '_> {
                     self.mod_eol_spacing_rules_cost(&b, z, t, false, None, true, true);
                 }
             }
-            DrFig::Via { via, origin, bi, ei, .. } => {
+            DrFig::Via { via, origin, bi, .. } => {
                 let vd = &tech.via_defs[via];
-                for (b, z) in [(shift(&bbox(&vd.layer1_figs), origin), bi.2), (shift(&bbox(&vd.layer2_figs), origin), ei.2)] {
+                // Upstream rule (`modPathCost`, since OpenROAD #12625): each metal pad costs on ITS
+                // layer's z, and only when that layer is in the worker's grid; a via reaching out
+                // of the grid (the stack to a pin above the top routing layer) costs its in-grid
+                // pad alone.
+                for (b, layer) in [(shift(&bbox(&vd.layer1_figs), origin), vd.layer1), (shift(&bbox(&vd.layer2_figs), origin), vd.layer2)] {
+                    let Some(z) = self.g.z_of(layer) else { continue };
                     self.mod_min_spacing_cost_planar(&b, z, t, false, ndr, false, true, true);
                     self.mod_min_spacing_cost_via(&b, z, t, true, false, false, ndr);
                     self.mod_min_spacing_cost_via(&b, z, t, false, false, false, ndr);
                     if mod_eol {
                         self.mod_eol_spacing_rules_cost(&b, z, t, false, eol_of(z), true, true);
                     }
+                }
+                // The cut costs sit on the grid's via edges, which need the via's node: both layers
+                // in the grid and its origin on a grid line each way (`drVia::hasMazeIdx`).
+                if !self.via_has_maze_idx(vd, origin) {
+                    return;
                 }
                 // Per cut: its cut spacing (when asked), then, always, the inter-layer cut spacing
                 // up and down.
@@ -1071,6 +1081,12 @@ impl CostWorker<'_, '_> {
                 }
             }
         }
+    }
+
+    /// `initMazeIdx_connFig` gives a via its node only when its origin is on a grid line in x and
+    /// in y and both its layers are in the grid (`hasMazeIdx` on each layer).
+    fn via_has_maze_idx(&self, vd: &crate::tech::ViaDef, origin: P) -> bool {
+        self.g.xs.binary_search(&origin.0).is_ok() && self.g.ys.binary_search(&origin.1).is_ok() && self.g.z_of(vd.layer1).is_some() && self.g.z_of(vd.layer2).is_some()
     }
 
     /// Via cost at every node a wire runs over (not its last) where the layer forbids a via
@@ -1468,6 +1484,50 @@ mod tests {
         let routing = |dir| Layer { kind: LayerKind::Routing, dir, width, min_width: width, min_area, spacing: Some(SpacingTable { widths: vec![0], prls: vec![0, 500], values: vec![vec![near, far]] }.into()), ..Default::default() };
         let vd = crate::tech::ViaDef { name: "V".into(), is_default: true, layer1: 2, cut: 3, layer2: 4, layer1_figs: vec![via], cut_figs: vec![Rect { xl: -10, yl: -10, xh: 10, yh: 10 }], layer2_figs: vec![via], cut_class: None };
         Tech { layers: vec![Layer::default(), Layer::default(), routing(Dir::Horizontal), Layer { kind: LayerKind::Cut, cut_spacing, ..Default::default() }, routing(Dir::Vertical)], manufacturing_grid: 5, via_defs: vec![vd], obs_own_width: false }
+    }
+
+    /// Three routing layers (2 H, 4 V, 6 H, cuts 3 and 5) with the run-length spacing of
+    /// [`tech_via`], vias V12 (2-4) and V23 (4-6), each pad 100 x 100.
+    fn tech_three() -> Tech {
+        let mut t = tech_via(100, Rect { xl: -50, yl: -50, xh: 50, yh: 50 }, 0, 100, 100, Some(50));
+        let routing = t.layers[2].clone();
+        t.layers.push(Layer { kind: LayerKind::Cut, cut_spacing: Some(50), ..Default::default() });
+        t.layers.push(routing);
+        let mut v23 = t.via_defs[0].clone();
+        (v23.name, v23.layer1, v23.cut, v23.layer2) = ("V23".into(), 4, 5, 6);
+        t.via_defs.push(v23);
+        t
+    }
+
+    /// Upstream rule (`modPathCost`, since OpenROAD #12625): a committed via reaching out of the
+    /// worker's grid — here V23 from layer 4 (in the grid) up to layer 6 (above it, as the stack to
+    /// a pin above the top routing layer) — costs its layer-4 pad on layer 4's z and nothing else:
+    /// the pad on layer 6 has no z, and the cut costs need the via's node, which it does not have.
+    /// The worker places that via with z 0 for the missing layer, so before the rule the layer-6
+    /// pad was costed as wire spacing on the grid's FIRST layer (layer 2) around the via. (The
+    /// layer-4 pad's cost on vias from below sits on layer 2's nodes by right: their up edges.)
+    #[test]
+    fn a_via_out_of_the_grid_costs_only_its_pad_on_the_layer_in_it() {
+        let t = tech_three();
+        let mut g = grid();
+        let via = DrFig::Via { via: 1, origin: (500, 500), bi: (0, 0, 0), ei: (0, 0, 0), tapered: false, bottom_connected: false, top_connected: false, lonely: false };
+        let mut nets = vec![crate::dr::drw::DrNet { id: 0, net: 0, pins: vec![], num_pins_in: 0, pin_box: Rect::new(0, 0, 0, 0), ext: vec![via], route: vec![] }];
+        crate::dr::drw::localize_ext(&t, &g, &Rect::new(0, 0, 900, 900), &mut nets);
+        let before = g.nodes.clone();
+        let defaults = [None, None, None, Some(0), None, Some(1), None];
+        let shapes = |_: &Fixed| Vec::new();
+        let aps = |_: usize| Vec::new();
+        let block = |_: usize| false;
+        let fixed: Vec<PackedRTree<Fixed>> = Vec::new();
+        let through = [[false; 4]; 2];
+        let cx = CostCtx { tech: &t, defaults: &defaults, eol: &[], ndrs: Vec::new(), use_min_spacing_obs: true, through: &through, via_access_layer: 2, fixed: &fixed, term_shapes: &shapes, port_aps: &aps, inst_is_block: &block, inst_is_macro: &block, inst_term_aps: &|_, _| Vec::new() };
+        let fig = nets[0].ext[0].clone();
+        let mut w = CostWorker { cx: &cx, g: &mut g, ap_svia: BTreeMap::new() };
+        w.mod_path_cost(&fig, ModCost::AddRoute, true, true, None);
+        let plane = g.xs.len() * g.ys.len();
+        assert!(before.iter().all(|n| n.route_planar == 0));
+        assert!(g.nodes[..plane].iter().all(|n| n.route_planar == 0), "no wire cost on layer 2's z");
+        assert!(g.nodes[plane..].iter().any(|n| n.route_planar > 0), "the layer-4 pad's wire cost on layer 4's z");
     }
 
     fn with_defaults<R>(t: &Tech, g: &mut GridGraph, eol: &[EolTable], fixed: &[PackedRTree<Fixed>], f: impl FnOnce(&mut CostWorker<'_, '_>) -> R) -> R {
