@@ -387,6 +387,29 @@ fn patch_guides(net: &GuideNet<'_>, pin: &GuidePin, guides: &mut Vec<(usize, Rec
     fill_guides_up_to_z(best, pt.2, hh, hv, guides);
 }
 
+/// `getGuidePins`: the pins a net's guides must reach — its instance terminals, then each port
+/// NOT covered by same-net instance-terminal metal (`covered[k]` for `pins[k]`), in order; the
+/// covered ports are added back at the end only when fewer than two pins would be left.
+///
+/// Upstream rule (`GuideProcessor::genGuides`, since OpenROAD #12534): as in global routing, a
+/// port on a same-net pad pin's metal (a bond-pad port) is reached through that pin, so guide
+/// processing neither covers it with patched guides nor makes it a gr pin; it stays when dropping
+/// it would leave a one-pin net (the path search fails on those, DRT-0222).
+pub fn guide_pins(pins: Vec<GuidePin>, covered: &[bool]) -> Vec<GuidePin> {
+    let (mut keep, mut held) = (Vec::with_capacity(pins.len()), Vec::new());
+    for (p, &c) in pins.into_iter().zip(covered) {
+        if p.is_port && c {
+            held.push(p);
+        } else {
+            keep.push(p);
+        }
+    }
+    if keep.len() < 2 {
+        keep.extend(held);
+    }
+    keep
+}
+
 /// Every pin covered: instance terminals, then ports.
 pub fn cover_pins(net: &GuideNet<'_>, guides: &mut Vec<(usize, Rect)>) {
     let order: Vec<usize> = (0..net.pins.len()).filter(|&i| !net.pins[i].is_port).chain((0..net.pins.len()).filter(|&i| net.pins[i].is_port)).collect();
@@ -1035,6 +1058,23 @@ mod tests {
 
     fn grid() -> GCellGrid {
         GCellGrid { x: (0, 4, 100), y: (0, 3, 100), die: Rect { xl: -10, yl: -10, xh: 410, yh: 305 } }
+    }
+
+    /// Rule (`getGuidePins`, OpenROAD #12534): a port covered by same-net instance metal leaves the
+    /// guide pins; the others keep their order (instance terminals, then ports); with fewer than
+    /// two left the covered ports come back, at the end.
+    #[test]
+    fn a_covered_port_leaves_the_guide_pins_unless_one_pin_would_be_left() {
+        let pin = |name: &str, is_port: bool| GuidePin { name: name.into(), is_port, id: 0, shapes: vec![], aps: vec![] };
+        let names = |v: Vec<GuidePin>| v.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        let pins = vec![pin("pad/ASIG5V", false), pin("u1/A", false), pin("PIN/bond", true), pin("PIN/other", true)];
+        assert_eq!(names(guide_pins(pins, &[false, false, true, false])), ["pad/ASIG5V", "u1/A", "PIN/other"]);
+        let lone = vec![pin("PIN/bond", true), pin("PIN/other", true)];
+        assert_eq!(names(guide_pins(lone, &[true, false])), ["PIN/other", "PIN/bond"], "one left: the covered port returns, last");
+        let pad_only = vec![pin("pad/ASIG5V", false), pin("PIN/bond", true)];
+        assert_eq!(names(guide_pins(pad_only, &[false, true])), ["pad/ASIG5V", "PIN/bond"]);
+        let inst_cov = vec![pin("a/Z", false), pin("b/A", false)];
+        assert_eq!(names(guide_pins(inst_cov, &[true, true])), ["a/Z", "b/A"], "only ports are dropped");
     }
 
     // Closed integer intervals: [1,3] and [4,6] TOUCH and join; [1,3] and [5,6] do not.

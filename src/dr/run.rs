@@ -547,12 +547,14 @@ pub fn init_guide(db: &Db, d: &DesignIn, log: Sink) -> Res<GuidesIn> {
             let aps = d.pa.class_aps[c][t].iter().flatten().map(|a| ((a.point.0 - rep.unique.location.0 + loc.0, a.point.1 - rep.unique.location.1 + loc.1), a.layer)).collect();
             pins.push(GuidePin { name: it.clone(), is_port: false, id: i, shapes: Vec::new(), aps });
         }
+        let mut covered = vec![false; pins.len()];
         for bt in db.net_bterms(name) {
             let k = port_index[bt.as_str()];
             let aps = d.pa.port_aps[k].iter().flatten().map(|a| (a.point, a.layer)).collect();
+            covered.push(port_covered(db, &bt, &db.net_iterms(name))?);
             pins.push(GuidePin { name: format!("PIN/{bt}"), is_port: true, id: k, shapes: Vec::new(), aps });
         }
-        net_pins.push(pins);
+        net_pins.push(crate::dr::guides::guide_pins(pins, &covered));
     }
     let gen = |(name, pins): (&String, Vec<GuidePin>)| -> Option<NetGuides> {
         let net = GuideNet { tech, grid: &grid, cfg: &gcfg, pins };
@@ -588,6 +590,47 @@ pub fn init_guide(db: &Db, d: &DesignIn, log: Sink) -> Res<GuidesIn> {
     log(Line::Info(179, "Init gr pin query.".into()));
     log(Line::Info(245, "skipped writing guide updates to database.".into()));
     Ok(GuidesIn { grid, raw, by_net })
+}
+
+/// `findCoveringITerm(bterm) != nullptr` over the database: the port's ROUTING-layer boxes on
+/// its placed pins, each inside a same-layer box of one of the net's instance terminals
+/// (`inst/term`) on a placed instance ([`crate::pin_geometry::is_covered`]).
+fn port_covered(db: &Db, bterm: &str, net_iterms: &[String]) -> Result<bool, String> {
+    let e = |x: vyges_opendb::Error| x.to_string();
+    let routing = |n: i64| n >= 0 && db.layer_get_type(&db.layer_name_by_number(n)).is_ok_and(|t| t == "ROUTING");
+    let placed = |s: &str| matches!(s, "PLACED" | "FIRM" | "LOCKED" | "FIXED" | "COVER");
+    let mut port = Vec::new();
+    for p in 0..db.num_bterm_get_b_pins(bterm) {
+        if !placed(&db.bpin_get_placement_status(bterm, p)) {
+            continue;
+        }
+        for (n, x0, y0, x1, y1) in db.bpin_layer_boxes(bterm, p).map_err(e)? {
+            if routing(n) {
+                port.push((n, Rect::new(x0, y0, x1, y1)));
+            }
+        }
+    }
+    if port.is_empty() {
+        return Ok(false);
+    }
+    let mut candidates = Vec::with_capacity(net_iterms.len());
+    for it in net_iterms {
+        let (inst, term) = it.rsplit_once('/').ok_or("inst/term")?;
+        if !db.inst_is_placed(inst) {
+            candidates.push((false, Vec::new()));
+            continue;
+        }
+        let master = db.inst_get_master(inst);
+        let xf = crate::tech::read::transform(db, inst);
+        let mut shapes = Vec::new();
+        for p in 0..db.num_mpins(&master, term) {
+            for (n, x0, y0, x1, y1) in db.mpin_boxes(&master, term, p).map_err(e)? {
+                shapes.push((n, xf.apply(Rect::new(x0, y0, x1, y1))));
+            }
+        }
+        candidates.push((true, shapes));
+    }
+    Ok(crate::pin_geometry::is_covered(&port, &candidates))
 }
 
 /// Per instance, its unique class.

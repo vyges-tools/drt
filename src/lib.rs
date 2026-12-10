@@ -19,6 +19,7 @@ pub mod dr;
 pub mod gc;
 pub mod order;
 pub mod pa;
+pub mod pin_geometry;
 pub mod polygon90;
 pub mod polygon_formation;
 pub mod rtree;
