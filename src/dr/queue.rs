@@ -145,6 +145,38 @@ fn opt_key(q: &QueueCtx<'_>, o: &Option<Owner>) -> (i32, String, i64) {
     o.as_ref().map_or((-1, String::new(), -1), |o| owner_key(q, o))
 }
 
+/// The patches the check still holds after their write-back dropped them, per design net, until
+/// the check rebuilds that net.
+///
+/// Upstream rule (`writeGCPatchesToDRWorker` with `updateDRNet`, `route_queue_main`): a patch
+/// with no path point and no via of its worker net on its layer is not written to the worker
+/// net, but the check already merged it into its copy of the design net (`updateGCWorker` after
+/// the surgical fix), and `updateDRNet` only queues the rebuild (`modifiedDRNets_`, applied at
+/// the start of the next `main()`). Until then a rip-up of any worker net of that design net
+/// lifts the end-of-line cost of the check's copy (`modEolCosts_poly(gcNet, subRouteShape)`),
+/// patch included: the cost the check net's add put there comes off whole. Our rip-up rebuilds
+/// the metal from the worker nets, so it adds the held patches back for the subtraction.
+#[derive(Default)]
+struct HeldPatches(HashMap<String, Vec<(usize, Rect)>>);
+
+impl HeldPatches {
+    /// A dropped patch of design net `name`: the check keeps its metal.
+    fn hold(&mut self, name: String, metal: Vec<(usize, Rect)>) {
+        self.0.entry(name).or_default().extend(metal);
+    }
+
+    /// The check rebuilt design net `name` from its worker nets: nothing held any more.
+    fn rebuilt(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+
+    /// The metal a rip-up of a worker net of `name` lifts the end-of-line cost of, besides the
+    /// worker nets' own: what the check still holds.
+    fn held(&self, name: &str) -> &[(usize, Rect)] {
+        self.0.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
 struct NetState {
     reroutes: u32,
     ripup_avoids: u32,
@@ -346,6 +378,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
     // next check).
     let mut swap_orig: HashMap<(usize, (i32, i32), usize), usize> = HashMap::new();
     let mut pending: Vec<usize> = Vec::new();
+    let mut held = HeldPatches::default();
     let gc_dump = crate::debug::on(crate::debug::Group::Gc);
     let mut gw = check_init(q, nets, &state, if gc_dump { Some(&mut events) } else { None });
     let mut gc_version = 1i64;
@@ -363,7 +396,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
             if no_solution {
                 continue;
             }
-            flush_pending(&mut gw, q, nets, &state, &mut pending);
+            flush_pending(&mut gw, q, nets, &state, &mut pending, &mut held);
             gw.target = Some(Owner::Net((q.name)(i)));
             // `setTargetNet(frNet)`: no worker net is the target (`targetDRNet_` stays null).
             let (m, pw, dropped) = gc_main_surgical(&mut gw, q, nets, &state, &rq, None, true);
@@ -372,7 +405,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
             }
             events.push(Event::SwapCheck { net: i, markers: m.len() });
             if m.is_empty() {
-                events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[], &mut pending));
+                events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[], &mut pending, &mut held));
             } else {
                 let next = Entry { block: Block::Net(i), num_reroute: e.num_reroute + 1, do_route: false, checking: None };
                 events.push(Event::Push { block: next.block.clone(), num_reroute: next.num_reroute, do_route: false, checking: None });
@@ -401,7 +434,11 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
                 rq.remove_net(i);
                 let siblings = sibling_metal(q.mcfg.tech, &state, &|j| (q.name)(j), i);
                 crate::dr::route::CUR_NET.with(|c| *c.borrow_mut() = (q.name)(i));
-                let (searches, figs) = reroute_net(w, st, q.mcfg, &nets[i], ndr, &cx, state[i].reroutes, &old, &siblings);
+                // The rip-up lifts the check net's end-of-line cost: its worker nets' metal and any
+                // patch the check still holds ([`HeldPatches`]).
+                let mut lifted = siblings.clone();
+                lifted.extend_from_slice(held.held(&(q.name)(i)));
+                let (searches, figs) = reroute_net(w, st, q.mcfg, &nets[i], ndr, &cx, state[i].reroutes, &old, &lifted);
                 rq.add_net(q.mcfg.tech, i, &figs);
                 maze_net_end(w, st, &nets[i], &cx);
                 crate::dr::route::edge_watch(w, "after-maze-net-end");
@@ -414,7 +451,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
                 // `updateDRNet(net)` then `main()`: its check update applied with any still
                 // pending (a patch dropped by the last write-back), once per design net, by id.
                 pending.push(i);
-                flush_pending(&mut gw, q, nets, &state, &mut pending);
+                flush_pending(&mut gw, q, nets, &state, &mut pending, &mut held);
                 if gc_dump {
                     events.push(Event::Gc(format!("gcupd|{}", owner_tag(&owner)) + &gw.dump(&owner)));
                 }
@@ -430,7 +467,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
                 crate::dr::route::edge_watch(w, "after-check-eol");
                 // The patches go to the net at the point of its paths nearest each.
                 let points: Vec<(i32, i32, usize)> = searches.iter().flat_map(|s| s.path.iter()).map(|m| (w.g.xs[m.0 as usize], w.g.ys[m.1 as usize], w.g.zs[m.2 as usize])).collect();
-                let written = write_gc_patches(q, &mut state, &mut rq, &pw, &points, &mut pending);
+                let written = write_gc_patches(q, &mut state, &mut rq, &pw, &points, &mut pending, &mut held);
                 crate::dr::route::edge_watch(w, "after-write-patches");
                 checked.insert(Block::Owner(owner.clone()), (gc_version, m.len()));
                 last_markers = m.len();
@@ -452,7 +489,7 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
                     Block::Owner(o) => o.clone(),
                 };
                 // `main()` applies the pending check updates first (`updateGCWorker`).
-                flush_pending(&mut gw, q, nets, &state, &mut pending);
+                flush_pending(&mut gw, q, nets, &state, &mut pending, &mut held);
                 let m = check(&mut gw, &owner);
                 checked.insert(b.clone(), (gc_version, m.len()));
                 last_markers = m.len();
@@ -512,13 +549,13 @@ pub fn route_queue(w: &mut CostWorker<'_, '_>, st: &mut MazeState, q: &QueueCtx<
         crate::dr::route::edge_watch(w, "after-marker-cost");
     }
     gw.target = None;
-    flush_pending(&mut gw, q, nets, &state, &mut pending);
+    flush_pending(&mut gw, q, nets, &state, &mut pending, &mut held);
     let (m, pw, dropped) = gc_main_surgical(&mut gw, q, nets, &state, &rq, None, secondary.is_some());
     if dropped > 0 {
         events.push(Event::AreaPatchesDropped(dropped));
     }
     events.push(Event::Final { markers: m, patches: pw.iter().map(|(_, p)| p.clone()).collect() });
-    events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[], &mut pending));
+    events.extend(write_gc_patches(q, &mut state, &mut rq, &pw, &[], &mut pending, &mut held));
     events
 }
 
@@ -598,7 +635,7 @@ fn swap_walk(figs: &mut Vec<DrFig>, cut_of: &dyn Fn(usize) -> usize, secondary: 
 
 /// The pending `updateDRNet`s applied, as the next check's `updateGCWorker` applies them: once
 /// per design net, by id.
-fn flush_pending(gw: &mut Worker<'_>, q: &QueueCtx<'_>, nets: &[DrNet], state: &[NetState], pending: &mut Vec<usize>) {
+fn flush_pending(gw: &mut Worker<'_>, q: &QueueCtx<'_>, nets: &[DrNet], state: &[NetState], pending: &mut Vec<usize>, held: &mut HeldPatches) {
     let mut ids: Vec<(usize, Owner)> = Vec::new();
     for &i in pending.iter() {
         let o = Owner::Net((q.name)(i));
@@ -615,6 +652,11 @@ fn flush_pending(gw: &mut Worker<'_>, q: &QueueCtx<'_>, nets: &[DrNet], state: &
             (owner, route, taper)
         })
         .collect();
+    for (owner, _, _) in &batch {
+        if let Owner::Net(name) = owner {
+            held.rebuilt(name);
+        }
+    }
     if !batch.is_empty() {
         gw.replace_routes(&batch);
     }
@@ -1019,7 +1061,7 @@ fn update_patched(gw: &mut Worker<'_>, q: &QueueCtx<'_>, nets: &[DrNet], state: 
 /// with metal on its layer ([`nearest_via_origin`]), else the patch skipped (the net stays
 /// modified, [`Event::PatchSkipped`]) and the net's check update made pending, since the check
 /// already merged the patch into its own copy of the net.
-fn write_gc_patches(q: &QueueCtx<'_>, state: &mut [NetState], rq: &mut RouteRq, pw: &[(usize, PatchWire)], points: &[(i32, i32, usize)], pending: &mut Vec<usize>) -> Vec<Event> {
+fn write_gc_patches(q: &QueueCtx<'_>, state: &mut [NetState], rq: &mut RouteRq, pw: &[(usize, PatchWire)], points: &[(i32, i32, usize)], pending: &mut Vec<usize>, held: &mut HeldPatches) -> Vec<Event> {
     let mut out = Vec::new();
     for (ni, p) in pw {
         let moved = move_to_nearest(p.layer, p.origin, p.offset, points).or_else(|| {
@@ -1034,6 +1076,7 @@ fn write_gc_patches(q: &QueueCtx<'_>, state: &mut [NetState], rq: &mut RouteRq, 
             nearest_via_origin(p.layer, p.origin, &vias).map(|c| (c, moved_offset(p.origin, p.offset, c)))
         });
         let Some((origin, offset)) = moved else {
+            held.hold((q.name)(*ni), DrFig::Patch { layer: p.layer, origin: p.origin, offset: p.offset }.metal(q.mcfg.tech));
             pending.push(*ni);
             out.push(Event::PatchSkipped { net: *ni });
             continue;
@@ -1463,6 +1506,26 @@ pub fn order_map(order: &[usize]) -> BTreeMap<usize, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (`writeGCPatchesToDRWorker` + `updateDRNet` + `route_queue_main`): a patch whose
+    /// write-back is dropped stays in the check's copy of its design net until the check rebuilds
+    /// that net (`modifiedDRNets_`, at the next `main()`), so a rip-up of a worker net of that
+    /// design net in between lifts its end-of-line cost too; once rebuilt, nothing is held.
+    /// Held per design net: another design net's rip-up lifts none of it.
+    #[test]
+    fn a_dropped_patch_is_lifted_with_its_design_net_until_the_check_rebuilds_it() {
+        let mut h = HeldPatches::default();
+        assert!(h.held("n82").is_empty());
+        let patch = (6usize, Rect::new(8624, 1887, 8656, 1904));
+        h.hold("n82".into(), vec![patch]);
+        h.hold("n82".into(), vec![(4, Rect::new(0, 0, 10, 10))]);
+        assert_eq!(h.held("n82"), &[patch, (4, Rect::new(0, 0, 10, 10))]);
+        assert!(h.held("n81").is_empty(), "held per design net");
+        h.rebuilt("n81");
+        assert_eq!(h.held("n82").len(), 2, "another net's rebuild keeps it");
+        h.rebuilt("n82");
+        assert!(h.held("n82").is_empty(), "the rebuild drops what the check held");
+    }
 
     /// Rule (`initMazeCost_connFig` at the f11b4276 pin, OpenROAD #12116): the worker's check is
     /// built once — design shapes, then every worker net's — and NOT updated per worker net
