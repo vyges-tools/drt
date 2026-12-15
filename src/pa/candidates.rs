@@ -329,14 +329,19 @@ fn gen_centered(tech: &Tech, coords: &mut BTreeMap<i32, ApType>, low: i32, high:
     *e = (*e).min(ApType::Center);
 }
 
-/// For every via of the cut layer above `layer`, in priority order, the
-/// two coordinates that put its bottom shape flush with the rectangle's edges — when it fits.
+/// How many single-cut vias, in priority order, make enclosed-boundary coordinates: the default
+/// `max_vias` of the reference's `getPriorityViaDefs`.
+const ENCLOSED_BOUNDARY_VIAS: usize = 2;
+
+/// For the first two vias of the cut layer above `layer`, in priority order, the two coordinates
+/// that put the via's bottom shape flush with the rectangle's edges, when it fits. A via that does
+/// not fit still counts as one of the two.
 fn gen_enclosed_boundary(cx: &Context<'_>, coords: &mut BTreeMap<i32, ApType>, rect: Rect, layer: usize, is_curr_horz: bool) {
     if layer + 1 > cx.tech.top_layer_num() {
         return;
     }
     let Some(vias) = cx.via_priority.get(&(layer + 1)) else { return };
-    for &v in vias {
+    for &v in vias.iter().take(ENCLOSED_BOUNDARY_VIAS) {
         let b = cx.tech.via_defs[v].layer1_bbox();
         if b.dx() > rect.dx() || b.dy() > rect.dy() {
             continue;
@@ -392,6 +397,20 @@ mod tests {
         let track = BTreeMap::from([(100, ApType::OnGrid), (200, ApType::OnGrid)]);
         gen_on_track(&mut coords, &track, 0, 300, false);
         assert_eq!(coords, BTreeMap::from([(100, ApType::Center), (200, ApType::OnGrid)]));
+    }
+
+    /// Rule: only the first two single-cut vias in priority order make enclosed-boundary
+    /// coordinates (the limit is the default argument of `getPriorityViaDefs`); a third via, with
+    /// coordinates of its own, makes none.
+    #[test]
+    fn only_the_first_two_vias_make_enclosed_boundary_coordinates() {
+        let wide = |name: &str, hw: i32| via(name, Rect::new(-hw, -85, hw, 85));
+        let t = tech(vec![wide("C", 110), wide("B", 100), wide("A", 90)]);
+        let cx = Context { tech: &t, track_coords: vec![BTreeMap::new(); t.layers.len()], via_priority: via_priority(&t) };
+        assert_eq!(cx.via_priority[&3], vec![2, 1, 0], "smaller shapes first");
+        let mut coords = BTreeMap::new();
+        gen_enclosed_boundary(&cx, &mut coords, Rect::new(0, 0, 400, 1000), 2, false);
+        assert_eq!(coords.keys().copied().collect::<Vec<_>>(), vec![90, 100, 300, 310]);
     }
 
     /// Rule: an enclosed-boundary coordinate that is already on-track stays on-track (the smaller
