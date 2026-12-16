@@ -272,6 +272,12 @@ not reach the routes still match the unpatched reference.
   does, taking the count of the first default via, below then above, whose cut class is named; a
   default via with no cut class is refused.
 
+- **A via pad on a pin below the routing layers.** A layer's `LEF58_AREA … EXCEPTRECTANGLE` rule
+  spares a small pin as long as the pin is a rectangle; a via pad that sticks out of it ends that,
+  and no wire can make the shape larger there. The reference does not see it: its area check passes
+  over any shape that contains library metal. This router first looks for access points whose pad
+  keeps the rule, and takes another only for a pin that has none.
+
 Area patches, owned where they are: when a net has several pieces in one worker, a minimum-area
 or `LEF58_AREA` patch goes to the first piece with metal on the patch's layer that touches it
 where it is (its boundary shapes, its route shapes, then its pins' shapes), and is written at the

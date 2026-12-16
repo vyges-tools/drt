@@ -23,6 +23,8 @@
 //!   sticks out of the pin is skipped when the via must stay in the pin (the via-in-pin range, or
 //!   an enclosed-boundary point); a via is kept when a segment leaving it on its other layer passes
 //!   in some direction (south, west, east, north, first to pass) — at most two per point;
+//! - on a layer below the routing layers, a via whose pad makes the pin break the layer's LEF58_AREA
+//!   rule is skipped, unless the pin then has no point at all (ours, see [`gen_pin_access`]);
 //! - if no point got an access (for a standard cell: a via at or below the via-access layer, any
 //!   access above it), every point's vias are tried again with the retry rules; a top-level port
 //!   with a planar access skips the vias entirely;
@@ -172,19 +174,41 @@ pub struct Unsupported(pub &'static str);
 struct Shapes {
     sets: Vec<Polygon90Set>,
     rects: Vec<Vec<Rect>>,
+    /// Whether a via whose pad spoils the pin's area is skipped ([`pad_spoils_the_pin_area`]).
+    judge_area: bool,
 }
 
 /// Every kept access point of a pin whose shapes (design coordinates) are `shapes`.
+///
+/// DIVERGENCE, deliberate (D16): first without the vias whose pad spoils the pin's area
+/// ([`pad_spoils_the_pin_area`]) and without the nearby-track rounds; only a pin left with no
+/// point is searched again as the reference searches it, so none loses its last access.
 pub fn gen_pin_access(pin: &Pin<'_>, shapes: &[(usize, Rect)], trace: &mut Trace) -> Result<Vec<AccessPoint>, Unsupported> {
+    let judged = |l: usize| l < pin.cfg.bottom_routing_layer && !pin.cx.tech.layers[l].lef58_area.is_empty();
+    if shapes.iter().any(|s| judged(s.0)) {
+        let mut first: Trace = trace.as_ref().map(|_| Vec::new());
+        let aps = gen_pin_access_rounds(pin, shapes, true, &mut first)?;
+        if !aps.is_empty() {
+            if let (Some(t), Some(f)) = (trace.as_mut(), first) {
+                t.extend(f);
+            }
+            return Ok(aps);
+        }
+    }
+    gen_pin_access_rounds(pin, shapes, false, trace)
+}
+
+/// The rounds over a pin, until enough points are kept.
+fn gen_pin_access_rounds(pin: &Pin<'_>, shapes: &[(usize, Rect)], judge_area: bool, trace: &mut Trace) -> Result<Vec<AccessPoint>, Unsupported> {
     let mut sets = merge_pin_shapes(pin.cx.tech, shapes);
     let rects = sets.iter_mut().map(|s| s.rectangles()).collect();
-    let mut sh = Shapes { sets, rects };
+    let mut sh = Shapes { sets, rects, judge_area };
     let mut aps: Vec<AccessPoint> = Vec::new();
     let mut apset: BTreeSet<((i32, i32), usize)> = BTreeSet::new();
     let mut enough = false;
     for upper in [ApType::OnGrid, ApType::HalfGrid, ApType::Center, ApType::EncOpt, ApType::NearbyGrid] {
         for lower in [ApType::OnGrid, ApType::HalfGrid, ApType::Center, ApType::EncOpt] {
-            if upper == ApType::NearbyGrid && !aps.is_empty() {
+            if upper == ApType::NearbyGrid && (judge_area || !aps.is_empty()) {
                 continue;
             }
             if enough {
@@ -474,6 +498,10 @@ fn filter_via_access(pin: &Pin<'_>, sh: &Shapes, ap: &mut AccessPoint, try_all: 
             push(trace, || Event::VTry { via: v, skip: Some("P"), ext: Some(ext) });
             continue;
         }
+        if sh.judge_area && vd.layer1 == layer && pad_spoils_the_pin_area(pin, sh, layer, shift(vd.layer1_bbox(), ap.point)) {
+            push(trace, || Event::VTry { via: v, skip: Some("A"), ext: Some(ext) });
+            continue;
+        }
         push(trace, || Event::VTry { via: v, skip: None, ext: Some(ext) });
         if check_via_planar_access(pin, sh, ap, v, trace) {
             ap.vias.push(v);
@@ -488,6 +516,33 @@ fn filter_via_access(pin: &Pin<'_>, sh: &Shapes, ap: &mut AccessPoint, try_all: 
             }
         }
     }
+}
+
+/// Whether a via pad turns a pin that meets its layer's LEF58_AREA rules into a shape that does
+/// not: an EXCEPTRECTANGLE rule spares the pin as long as it is a rectangle, and a pad sticking
+/// out of it ends that.
+///
+/// DIVERGENCE, deliberate (D16 of the divergence register; the reference with internal patch
+/// 0027). The reference never reports this shape: its area check passes over any polygon with a
+/// fixed edge, taking library metal as clean, and pin access runs without the area rules. Only on
+/// a layer below the bottom routing layer, where no wire or patch can make the shape larger
+/// later.
+fn pad_spoils_the_pin_area(pin: &Pin<'_>, sh: &Shapes, layer: usize, pad: Rect) -> bool {
+    let rules = &pin.cx.tech.layers[layer].lef58_area;
+    if layer >= pin.cfg.bottom_routing_layer || rules.is_empty() {
+        return false;
+    }
+    let breaks = |mut set: Polygon90Set| {
+        set.polygons().into_iter().any(|mut poly| {
+            let slices = poly.rectangles();
+            let area = slices.iter().map(|r| i64::from(r.xh - r.xl) * i64::from(r.yh - r.yl)).sum();
+            let is_rect = crate::polygon_formation::polygons_with_holes(&slices).first().is_some_and(|p| p.outer.len() == 4);
+            rules.violated(is_rect, &poly.max_rectangles(), area).is_some()
+        })
+    };
+    let mut with_pad = sh.sets[layer].clone();
+    with_pad.insert_rect(pad);
+    breaks(with_pad) && !breaks(sh.sets[layer].clone())
 }
 
 fn shift(r: Rect, p: (i32, i32)) -> Rect {
@@ -616,7 +671,7 @@ mod tests {
     fn shapes(t: &crate::tech::Tech, rects: &[(usize, Rect)]) -> Shapes {
         let mut sets = merge_pin_shapes(t, rects);
         let rects = sets.iter_mut().map(|s| s.rectangles()).collect();
-        Shapes { sets, rects }
+        Shapes { sets, rects, judge_area: true }
     }
 
     fn ap(point: (i32, i32), layer: usize) -> AccessPoint {
@@ -782,6 +837,62 @@ mod tests {
         filter_via_access(&pin, &sh, &mut a, true, &mut trace);
         let listed = trace.unwrap().iter().find_map(|e| if let Event::VList { vias, .. } = e { Some(vias.len()) } else { None });
         assert_eq!((listed, a.vias.len()), (Some(3), 2));
+    }
+
+    /// D16: the pin, 180 × 400 = 72,000, is below the 100,000 an EXCEPTRECTANGLE rule asks of any
+    /// other shape. The 170-wide pad centred on it stays inside and is kept; 10 off centre it
+    /// sticks out 5, so the shape is no rectangle any more and the via is skipped.
+    #[test]
+    fn a_pad_that_spoils_a_rectangular_pin_is_skipped_below_the_routing_layers() {
+        use crate::tech::AreaRule;
+        let vias_on = |x: i32, bottom: usize, pin_rects: &[Rect]| {
+            let mut t = tech();
+            t.layers[2].lef58_area.add(AreaRule { index: 0, area: 100_000, rect_width: 0, except_rectangle: true });
+            let cx = Context::new(&t, &[]);
+            let (c, owner) = (Config { bottom_routing_layer: bottom, ..cfg(true) }, Owner::Net("n".into()));
+            let pin = Pin { cx: &cx, cfg: &c, kind: TermKind::StdCell, is_block: false, boundary: None, target: &[], owner: &owner, via_target: None, avoid: None };
+            let mut a = ap((x, 0), 2);
+            filter_via_access(&pin, &shapes(&t, &pin_rects.iter().map(|&r| (2, r)).collect::<Vec<_>>()), &mut a, true, &mut None);
+            a.vias.len()
+        };
+        let vias = |x: i32, bottom: usize, pin_rect: Rect| vias_on(x, bottom, &[pin_rect]);
+        let pin = Rect::new(-90, -200, 90, 200);
+        assert_eq!(vias(0, 4, pin), 1, "inside the pin");
+        assert_eq!(vias(10, 4, pin), 0, "sticking out, also when every via is tried again");
+        assert_eq!(vias(10, 2, pin), 1, "a layer wires reach: the route can still make the shape larger");
+        assert_eq!(vias(10, 4, Rect::new(-90, -400, 90, 400)), 1, "large enough whatever its form");
+        assert_eq!(vias_on(10, 4, &[pin, Rect::new(90, 0, 110, 200)]), 1, "a pin that breaks the rule by itself is the library's");
+    }
+
+    /// D16, the whole pin, 180 wide: a 170-wide pad stays inside it near its middle only, and those
+    /// are the points kept. A 200-wide pad fits nowhere: the pin gets the points it had without
+    /// the rule.
+    #[test]
+    fn a_pin_no_pad_fits_in_keeps_its_access() {
+        use crate::tech::AreaRule;
+        let aps = |pad: i32, rule: bool| {
+            let mut t = tech();
+            t.via_defs[0].layer1_figs = vec![Rect::new(-pad / 2, -pad / 2, pad / 2, pad / 2)];
+            if rule {
+                t.layers[2].lef58_area.add(AreaRule { index: 0, area: 100_000, rect_width: 0, except_rectangle: true });
+            }
+            // l2 runs up, l4 across: tracks 10 off the pin's middle, so the on-track round comes
+            // before the round at the middle.
+            let tracks = [
+                crate::tech::TrackPattern { layer: 2, vertical_tracks: true, start: 10, num: 1, spacing: 480 },
+                crate::tech::TrackPattern { layer: 4, vertical_tracks: false, start: 0, num: 1, spacing: 370 },
+            ];
+            let cx = Context::new(&t, &tracks);
+            let (c, owner) = (Config { bottom_routing_layer: 4, ..cfg(true) }, Owner::Net("n".into()));
+            let pin = Pin { cx: &cx, cfg: &c, kind: TermKind::StdCell, is_block: false, boundary: None, target: &[], owner: &owner, via_target: None, avoid: None };
+            gen_pin_access(&pin, &[(2, Rect::new(-90, -200, 90, 200))], &mut None).expect("supported")
+        };
+        let fits = |a: &AccessPoint| a.point.0.abs() <= 5;
+        assert!(aps(170, false).iter().any(|a| !fits(a)), "without the rule an off-centre point is kept");
+        let judged = aps(170, true);
+        assert!(!judged.is_empty() && judged.iter().all(fits), "{judged:?}");
+        assert!(!aps(200, true).is_empty());
+        assert_eq!(aps(200, true), aps(200, false));
     }
 
     /// Vias are ordered by how far their lower shape sticks out of the pin: on a 300-wide pin the
