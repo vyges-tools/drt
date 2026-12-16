@@ -54,6 +54,9 @@ pub struct Options {
     /// ⛔ MEASUREMENT ONLY — log the max-spacing pass's steps in the correlation instrument's
     /// format (`VYC MAXSPC …`, lines of this engine's own). The CLI never sets it.
     pub max_spacing_trace: bool,
+    /// Write the markers standing here (`detailed_route -output_drc`), rewritten after every
+    /// iteration so a long run can be looked into while it runs.
+    pub output_drc: Option<String>,
 }
 
 /// What routing did.
@@ -123,7 +126,7 @@ pub fn detailed_route_logged(db: &mut Db, tech: &Tech, opts: &Options, log: Sink
     drop(s);
     let end = opts.end_iteration.unwrap_or(crate::dr::flow::END_ITERATION);
     let s = crate::debug::stage("FlexDR::main");
-    let (routes, markers_by_iteration, flow_by_iteration, area_patches_dropped_no_owner) = dr(&d, &g, &p, &t, end, opts.max_spacing_trace, log)?;
+    let (routes, markers_by_iteration, flow_by_iteration, area_patches_dropped_no_owner) = dr(&d, &g, &p, &t, end, opts, log)?;
     drop(s);
     if area_patches_dropped_no_owner > 0 {
         log(Line::OwnWarnCode("DRT-PATCH-DROPPED", area_patches_dropped_warning(area_patches_dropped_no_owner)));
@@ -886,7 +889,7 @@ pub fn count_unrouted(nets: impl Iterator<Item = (bool, bool)>) -> usize {
 }
 
 /// The routes, the markers standing after each iteration run, and each iteration's flow.
-pub fn dr(d: &DesignIn, g: &GuidesIn, p: &Prep, t: &TaOut, end_iteration: usize, max_spacing_trace: bool, log: Sink) -> Res<(DesignRoutes, Vec<usize>, Vec<&'static str>, usize)> {
+pub fn dr(d: &DesignIn, g: &GuidesIn, p: &Prep, t: &TaOut, end_iteration: usize, opts: &Options, log: Sink) -> Res<(DesignRoutes, Vec<usize>, Vec<&'static str>, usize)> {
     log(Line::Info(187, "Start routing data preparation.".into()));
     let s = crate::debug::stage("FlexDR::init");
     let mut cx = dr_init(d, g, p, t);
@@ -901,7 +904,7 @@ pub fn dr(d: &DesignIn, g: &GuidesIn, p: &Prep, t: &TaOut, end_iteration: usize,
     let mut markers_by_iteration = Vec::new();
     let mut flow_by_iteration = Vec::new();
     // What the LEF58_MAXSPACING pass keeps between its calls (its secondary via lists grow).
-    let mut max_spacing = MaxSpacingState { trace: max_spacing_trace, ..Default::default() };
+    let mut max_spacing = MaxSpacingState { trace: opts.max_spacing_trace, ..Default::default() };
     // Markers read from the database stand as the design's (and in its region query) from the
     // start, and make the run resume past the first, rip-up-everything rows.
     for m in &d.db_markers {
@@ -942,12 +945,17 @@ pub fn dr(d: &DesignIn, g: &GuidesIn, p: &Prep, t: &TaOut, end_iteration: usize,
             crate::dr::log::violation_table(&p.tech, routes.markers().map(|m| (m.rule, m.layer))).into_iter().for_each(&mut *log);
             crate::dr::log::route_stats(&p.tech, d.dbu, routes.shapes.iter().flatten().map(|s| &s.fig)).into_iter().for_each(&mut *log);
         }
+        if let Some(f) = &opts.output_drc {
+            std::fs::write(f, crate::dr::log::drc_report(&p.tech, d.dbu, routes.markers())).map_err(|e| format!("{f}: {e}"))?;
+        }
         if standing == 0 {
             break;
         }
     }
-    // `end(true)` writes the DRC report first; no report file is configured here, so it warns.
-    log(Line::Warn(290, "Warning: no DRC report specified, skipped writing DRC report".into()));
+    // `end(true)` writes the DRC report first, or warns that none was asked for.
+    if opts.output_drc.is_none() {
+        log(Line::Warn(290, "Warning: no DRC report specified, skipped writing DRC report".into()));
+    }
     log(Line::Info(198, "Complete detail routing.".into()));
     crate::dr::log::route_stats(&p.tech, d.dbu, routes.shapes.iter().flatten().map(|s| &s.fig)).into_iter().for_each(&mut *log);
     Ok((routes, markers_by_iteration, flow_by_iteration, cx.area_patches_dropped.load(std::sync::atomic::Ordering::Relaxed)))

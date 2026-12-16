@@ -7,6 +7,7 @@ USAGE:
   vyges-drt pin_access (--db IN.odb | --lef A.lef [--lef B.lef …] --def D.def)
                        [--max-routing-layer LAYER] --out OUT.odb [-o REPORT.json]
   vyges-drt detailed_route --db IN.odb [--via-access-layer LAYER] [--end-iteration N]
+                       [--output-drc FILE]
                        --out OUT.def|OUT.odb [-o REPORT.json]
   vyges-drt --describe
   vyges-drt --help
@@ -43,6 +44,8 @@ OPTIONS:
                               routing layer)
   --end-iteration N           detailed_route: stop after search-and-repair iteration N
                               (counted from 0), whatever markers stand
+  --output-drc FILE           detailed_route: write the violations standing (rule, nets, box, layer)
+                              to FILE, rewritten after each iteration
   --out OUT.odb               write the database here
   -o FILE                     write the JSON report to FILE instead of stdout
   --threads N                 worker threads (also VYGES_THREADS); default a balanced count
@@ -90,7 +93,7 @@ EXIT STATUS:
   ],
   "invocation": {
     "args_template": ["detailed_route", "--db", "{db}", "--out", "{out}"],
-    "optional": [ { "arg": "report", "flag": "-o" }, { "arg": "via_access_layer", "flag": "--via-access-layer" }, { "arg": "end_iteration", "flag": "--end-iteration" }, { "arg": "threads", "flag": "--threads" } ],
+    "optional": [ { "arg": "report", "flag": "-o" }, { "arg": "via_access_layer", "flag": "--via-access-layer" }, { "arg": "end_iteration", "flag": "--end-iteration" }, { "arg": "output_drc", "flag": "--output-drc" }, { "arg": "threads", "flag": "--threads" } ],
     "emits_json": true,
     "findings_exit_codes": [1]
   },
@@ -102,6 +105,7 @@ EXIT STATUS:
       "out": { "type": "string", "description": "where to write the result: detailed_route writes a DEF if the name ends in .def, else a database; pin_access writes a database" },
       "via_access_layer": { "type": "string", "description": "detailed_route: the via-access layer (default the second routing layer)" },
       "end_iteration": { "type": "integer", "description": "detailed_route: stop after this search-and-repair iteration (counted from 0)" },
+      "output_drc": { "type": "string", "description": "detailed_route: write the violations standing to this file, rewritten after each iteration" },
       "threads": { "type": "integer", "description": "bound the worker threads; leave unset (the results are identical at any count)" },
       "report": { "type": "string", "description": "write the JSON report to FILE instead of stdout" }
     }

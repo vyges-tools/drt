@@ -232,6 +232,57 @@ pub fn viol_name(rule: Rule) -> &'static str {
     }
 }
 
+/// The DRC report's name for a marker: the constraint's own (`frConstraint::getViolName`, not the
+/// table's shortened one), a short on a cut layer being `Cut Short` (`TritonRoute::reportDRC`).
+pub fn report_name(rule: Rule, on_cut: bool) -> &'static str {
+    match rule {
+        Rule::Short if on_cut => "Cut Short",
+        Rule::Lef58SpacingEndOfLine(_) => "Lef58SpacingEndOfLine",
+        Rule::Lef58CutSpacingTable | Rule::Lef58CutSpacingTableInter => "Lef58CutSpacingTable",
+        Rule::Lef58EolKeepOut => "Lef58EolKeepOut",
+        r => viol_name(r),
+    }
+}
+
+/// The DRC report (`TritonRoute::reportDRC`, then `dbMarkerCategory::writeTR`): the markers sorted by
+/// layer, box, name and sources, then written name by name in the order each name is first met.
+/// Microns with four decimals. A floating supply is no object of the database, so it is not listed
+/// as a source.
+pub fn drc_report<'a>(tech: &Tech, dbu: i64, markers: impl Iterator<Item = &'a crate::gc::Marker>) -> String {
+    use crate::gc::Owner;
+    let source = |o: &Owner| match o {
+        Owner::Net(n) => Some(format!("net:{n}")),
+        Owner::InstTerm(i, t) => Some(format!("iterm:{i}/{t}")),
+        Owner::BlockTerm(t) => Some(format!("bterm:{t}")),
+        Owner::Inst(i) | Owner::InstBlockage(i, ..) => Some(format!("inst:{i}")),
+        Owner::Blockage(_) => Some("obstruction: ".into()),
+        Owner::FloatingGround | Owner::FloatingPower => None,
+    };
+    let mut rows: Vec<_> = markers
+        .map(|m| {
+            let name = report_name(m.rule, tech.layers[m.layer].kind == crate::tech::LayerKind::Cut);
+            (m.layer, (m.bbox.xl, m.bbox.yl, m.bbox.xh, m.bbox.yh), name, m.owners.iter().filter_map(source).collect::<Vec<_>>())
+        })
+        .collect();
+    rows.sort();
+    let mut names: Vec<&str> = Vec::new();
+    for r in &rows {
+        if !names.contains(&r.2) {
+            names.push(r.2);
+        }
+    }
+    let um = |v: i32| f64::from(v) / dbu as f64;
+    let mut out = String::new();
+    for n in names {
+        for (layer, b, _, srcs) in rows.iter().filter(|r| r.2 == n) {
+            out += &format!("violation type: {n}\n\tsrcs:");
+            srcs.iter().for_each(|s| out += &format!(" {s}"));
+            out += &format!("\n\tbbox = ({:.4}, {:.4}) - ({:.4}, {:.4}) on Layer {}\n", um(b.0), um(b.1), um(b.2), um(b.3), tech.layers[*layer].name);
+        }
+    }
+    out
+}
+
 /// `reportIterationViolations`' table, after `199` when markers stand: a column per layer that has
 /// one (layer order; a name of 7 or more characters shortened to its first two, `..`, its last two),
 /// a row per violation name (byte order; 15 or more characters cut to 12 and `..`).
@@ -355,6 +406,29 @@ mod tests {
             Line::OwnInfo(t) => format!("v {t}"),
             Line::OwnWarnCode(c, t) => format!("V {c} {t}"),
         }
+    }
+
+    /// Rule (reportDRC, writeTR): sorted by layer then box, written name by name in first-met order,
+    /// with the constraint's full name, `Cut Short` on a cut layer, microns to four decimals, and no
+    /// source for a floating supply.
+    #[test]
+    fn drc_report_groups_by_name_in_layer_order() {
+        use crate::gc::{Marker, Owner};
+        let l = |name: &str, kind| Layer { name: name.into(), kind, ..Layer::default() };
+        let tech = Tech { layers: vec![l("m1", LayerKind::Routing), l("v1", LayerKind::Cut), l("m2", LayerKind::Routing)], ..Tech::default() };
+        let m = |rule, layer, x, owners| Marker { rule, layer, bbox: Rect::new(x, 0, x + 10, 50), owners, victim: None, aggressor: None, second_victim: None, second_aggressor: None };
+        let net = |n: &str| Owner::Net(n.into());
+        let ms = [
+            m(Rule::Lef58SpacingEndOfLine(2), 2, 0, vec![net("a")]),
+            m(Rule::Short, 1, 0, vec![net("a"), Owner::Inst("u1".into())]),
+            m(Rule::Lef58SpacingEndOfLine(2), 0, 500, vec![net("b"), Owner::FloatingGround]),
+            m(Rule::Short, 0, 1234, vec![Owner::InstTerm("u2".into(), "A".into())]),
+        ];
+        let want = "violation type: Lef58SpacingEndOfLine\n\tsrcs: net:b\n\tbbox = (0.5000, 0.0000) - (0.5100, 0.0500) on Layer m1\n\
+                    violation type: Lef58SpacingEndOfLine\n\tsrcs: net:a\n\tbbox = (0.0000, 0.0000) - (0.0100, 0.0500) on Layer m2\n\
+                    violation type: Short\n\tsrcs: iterm:u2/A\n\tbbox = (1.2340, 0.0000) - (1.2440, 0.0500) on Layer m1\n\
+                    violation type: Cut Short\n\tsrcs: net:a inst:u1\n\tbbox = (0.0000, 0.0000) - (0.0100, 0.0500) on Layer v1\n";
+        assert_eq!(drc_report(&tech, 1000, ms.iter()), want);
     }
 
     /// Rule (readTechAndLibs, initDefaultVias, readDesign, printDefaultVias): the generated vias'
