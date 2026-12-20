@@ -130,6 +130,20 @@ pub struct Layer {
     /// A routing layer's LEF58_FORBIDDENSPACING rules io keeps (`frLef58ForbiddenSpcConstraint`,
     /// one per rule), in the technology's order, see [`read::lef58_forbidden_spacing_rules`].
     pub lef58_forbidden_spacing: Vec<ForbiddenSpacing>,
+    /// A cut layer's LEF58_EOLENCLOSURE rules that hold on the layer below, in the technology's
+    /// order. The reference reads none (D18), see [`read::eol_overhangs_below`].
+    pub eol_overhangs_below: Vec<EolOverhang>,
+}
+
+/// A LEF58_EOLENCLOSURE rule on the metal below a cut: where the metal past an edge of the cut
+/// stops at a line end (a boundary edge shorter than `eol_width`, both corners convex), it stops
+/// no nearer than `overhang`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EolOverhang {
+    /// The cut's class as a class index from 0; `None` for every cut.
+    pub class: Option<usize>,
+    pub eol_width: i32,
+    pub overhang: i32,
 }
 
 /// A LEF58_FORBIDDENSPACING rule as io keeps it and the check reads it
@@ -1681,7 +1695,7 @@ pub mod read {
                     let width_tbl_orth = width_tbl_orth(db, &name, dir == Dir::Horizontal);
                     let lef58_wrong_dir_spacing = lef58_wrong_dir_spacing_rules(db, &name);
                     let lef58_forbidden_spacing = lef58_forbidden_spacing_rules(db, &name);
-                    layers.push(Layer { name, kind: LayerKind::Routing, dir, width, min_width, pitch, wrong_way_width, spacing, cut_spacing: None, cut_classes: vec![], cut_table: None, cut_table_same_net: None, cut_table_inter: None, cut_enclosures: vec![], lef58_cut_spacing: vec![], eol, lef58_eol, eol_keepout, corner_spacing, min_area, min_enclosed_areas, rect_only, right_way_on_grid_only, num_masks, min_cuts, mt_safe_dist: 0, min_step, lef58_min_step, spacing_ranges, lef58_area, orth_spacing: vec![], lef58_max_spacing: vec![], width_tbl_orth, lef58_wrong_dir_spacing, lef58_forbidden_spacing });
+                    layers.push(Layer { name, kind: LayerKind::Routing, dir, width, min_width, pitch, wrong_way_width, spacing, cut_spacing: None, cut_classes: vec![], cut_table: None, cut_table_same_net: None, cut_table_inter: None, cut_enclosures: vec![], lef58_cut_spacing: vec![], eol, lef58_eol, eol_keepout, corner_spacing, min_area, min_enclosed_areas, rect_only, right_way_on_grid_only, num_masks, min_cuts, mt_safe_dist: 0, min_step, lef58_min_step, spacing_ranges, lef58_area, orth_spacing: vec![], lef58_max_spacing: vec![], width_tbl_orth, lef58_wrong_dir_spacing, lef58_forbidden_spacing, eol_overhangs_below: vec![] });
                 }
                 // `addCutLayer`: a MIM capacitor cut is not read; the first layer read being a cut
                 // layer, the masterslice placeholder goes below it and the cut layer itself is
@@ -1726,7 +1740,8 @@ pub mod read {
                     }
                     let orth_spacing = read::orth_spacing_table(db, &name);
                     let lef58_max_spacing = read::max_spacing_rules(db, &name, &cut_classes);
-                    layers.push(Layer { name, kind: LayerKind::Cut, width, cut_spacing, cut_classes, cut_table, cut_table_same_net, cut_enclosures, orth_spacing, lef58_max_spacing, ..Layer::default() });
+                    let eol_overhangs_below = read::eol_overhangs_below(db, &name, &cut_classes);
+                    layers.push(Layer { name, kind: LayerKind::Cut, width, cut_spacing, cut_classes, cut_table, cut_table_same_net, cut_enclosures, orth_spacing, lef58_max_spacing, eol_overhangs_below, ..Layer::default() });
                 }
                 _ => {}
             }
@@ -2086,6 +2101,34 @@ pub mod read {
                 Some((id, format!("Unsupported branch {clause} in PROPERTY LEF58_AREA for layer {layer}, skipping rule.")))
             })
             .collect()
+    }
+
+    /// A cut layer's LEF58_EOLENCLOSURE rules on the layer below, from the raw text the database
+    /// keeps (it builds no rule, and the reference router reads none: D18). Kept: the rules on
+    /// every edge of the cut, without an exact overhang; a rule on the long or the short edges
+    /// only, a class the layer does not have, and a clause the reader does not model are left to
+    /// `vyges-opendb check-eol-enclosure`.
+    pub fn eol_overhangs_below(db: &Db, layer: &str, classes: &[CutClass]) -> Vec<EolOverhang> {
+        use vyges_opendb::eol_enclosure::{read_property, EdgeKind, Side, PROPERTY};
+        let per_um = f64::from(db.dbu_per_micron());
+        let dbu = |um: f64| (um * per_um).round() as i32;
+        let props = db.layer_string_properties(layer);
+        let texts = props.iter().filter(|(k, _)| k.eq_ignore_ascii_case(PROPERTY));
+        let mut out = Vec::new();
+        for rule in texts.flat_map(|(_, v)| read_property(v).0) {
+            if rule.side == Side::Above || rule.edges != EdgeKind::All || rule.exact.is_some() {
+                continue;
+            }
+            let class = match &rule.cut_class {
+                None => None,
+                Some(n) => match classes.iter().position(|c| c.name.eq_ignore_ascii_case(n)) {
+                    Some(i) => Some(i),
+                    None => continue,
+                },
+            };
+            out.push(EolOverhang { class, eol_width: dbu(rule.eol_width), overhang: dbu(rule.overhang) });
+        }
+        out
     }
 
     /// io's LEF58_AREA loop for a routing layer: each rule not skipped

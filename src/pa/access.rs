@@ -24,7 +24,9 @@
 //!   an enclosed-boundary point); a via is kept when a segment leaving it on its other layer passes
 //!   in some direction (south, west, east, north, first to pass) — at most two per point;
 //! - on a layer below the routing layers, a via whose pad makes the pin break the layer's LEF58_AREA
-//!   rule is skipped, unless the pin then has no point at all (ours, see [`gen_pin_access`]);
+//!   rule, or whose cut sits nearer to a line end of the pin than the cut layer's
+//!   LEF58_EOLENCLOSURE allows, is skipped, unless the pin then has no point at all (ours, see
+//!   [`gen_pin_access`]);
 //! - if no point got an access (for a standard cell: a via at or below the via-access layer, any
 //!   access above it), every point's vias are tried again with the retry rules; a top-level port
 //!   with a planar access skips the vias entirely;
@@ -50,7 +52,7 @@ use std::collections::BTreeSet;
 use crate::gc::{Marker, Owner};
 use crate::pa::candidates::{merge_pin_shapes, round_candidates, ApType, Context, TermKind};
 use crate::pa::verdict::{planar_markers, via_markers, TargetShape};
-use crate::polygon90::{Polygon90Set, Rect};
+use crate::polygon90::{Edge, Polygon90Set, Rect};
 use crate::tech::{Dir, LayerKind, ViaDef};
 
 /// An access direction. `index` is the position in [`AccessPoint::access`].
@@ -174,17 +176,22 @@ pub struct Unsupported(pub &'static str);
 struct Shapes {
     sets: Vec<Polygon90Set>,
     rects: Vec<Vec<Rect>>,
-    /// Whether a via whose pad spoils the pin's area is skipped ([`pad_spoils_the_pin_area`]).
-    judge_area: bool,
+    /// Whether a via no wire can make good later is skipped ([`pad_spoils_the_pin_area`],
+    /// [`cut_is_too_near_a_line_end`]).
+    judge_pad: bool,
 }
 
 /// Every kept access point of a pin whose shapes (design coordinates) are `shapes`.
 ///
-/// DIVERGENCE, deliberate (D16): first without the vias whose pad spoils the pin's area
-/// ([`pad_spoils_the_pin_area`]) and without the nearby-track rounds; only a pin left with no
+/// DIVERGENCE, deliberate (D16, D18): first without the vias whose pad spoils the pin's area
+/// ([`pad_spoils_the_pin_area`]) or whose cut is too near a line end
+/// ([`cut_is_too_near_a_line_end`]), and without the nearby-track rounds; only a pin left with no
 /// point is searched again as the reference searches it, so none loses its last access.
 pub fn gen_pin_access(pin: &Pin<'_>, shapes: &[(usize, Rect)], trace: &mut Trace) -> Result<Vec<AccessPoint>, Unsupported> {
-    let judged = |l: usize| l < pin.cfg.bottom_routing_layer && !pin.cx.tech.layers[l].lef58_area.is_empty();
+    let layers = &pin.cx.tech.layers;
+    let judged = |l: usize| {
+        l < pin.cfg.bottom_routing_layer && (!layers[l].lef58_area.is_empty() || layers.get(l + 1).is_some_and(|c| !c.eol_overhangs_below.is_empty()))
+    };
     if shapes.iter().any(|s| judged(s.0)) {
         let mut first: Trace = trace.as_ref().map(|_| Vec::new());
         let aps = gen_pin_access_rounds(pin, shapes, true, &mut first)?;
@@ -199,16 +206,16 @@ pub fn gen_pin_access(pin: &Pin<'_>, shapes: &[(usize, Rect)], trace: &mut Trace
 }
 
 /// The rounds over a pin, until enough points are kept.
-fn gen_pin_access_rounds(pin: &Pin<'_>, shapes: &[(usize, Rect)], judge_area: bool, trace: &mut Trace) -> Result<Vec<AccessPoint>, Unsupported> {
+fn gen_pin_access_rounds(pin: &Pin<'_>, shapes: &[(usize, Rect)], judge_pad: bool, trace: &mut Trace) -> Result<Vec<AccessPoint>, Unsupported> {
     let mut sets = merge_pin_shapes(pin.cx.tech, shapes);
     let rects = sets.iter_mut().map(|s| s.rectangles()).collect();
-    let mut sh = Shapes { sets, rects, judge_area };
+    let mut sh = Shapes { sets, rects, judge_pad };
     let mut aps: Vec<AccessPoint> = Vec::new();
     let mut apset: BTreeSet<((i32, i32), usize)> = BTreeSet::new();
     let mut enough = false;
     for upper in [ApType::OnGrid, ApType::HalfGrid, ApType::Center, ApType::EncOpt, ApType::NearbyGrid] {
         for lower in [ApType::OnGrid, ApType::HalfGrid, ApType::Center, ApType::EncOpt] {
-            if upper == ApType::NearbyGrid && (judge_area || !aps.is_empty()) {
+            if upper == ApType::NearbyGrid && (judge_pad || !aps.is_empty()) {
                 continue;
             }
             if enough {
@@ -498,8 +505,12 @@ fn filter_via_access(pin: &Pin<'_>, sh: &Shapes, ap: &mut AccessPoint, try_all: 
             push(trace, || Event::VTry { via: v, skip: Some("P"), ext: Some(ext) });
             continue;
         }
-        if sh.judge_area && vd.layer1 == layer && pad_spoils_the_pin_area(pin, sh, layer, shift(vd.layer1_bbox(), ap.point)) {
+        if sh.judge_pad && vd.layer1 == layer && pad_spoils_the_pin_area(pin, sh, layer, shift(vd.layer1_bbox(), ap.point)) {
             push(trace, || Event::VTry { via: v, skip: Some("A"), ext: Some(ext) });
+            continue;
+        }
+        if sh.judge_pad && vd.layer1 == layer && cut_is_too_near_a_line_end(pin, sh, layer, vd, ap.point) {
+            push(trace, || Event::VTry { via: v, skip: Some("E"), ext: Some(ext) });
             continue;
         }
         push(trace, || Event::VTry { via: v, skip: None, ext: Some(ext) });
@@ -543,6 +554,42 @@ fn pad_spoils_the_pin_area(pin: &Pin<'_>, sh: &Shapes, layer: usize, pad: Rect) 
     let mut with_pad = sh.sets[layer].clone();
     with_pad.insert_rect(pad);
     breaks(with_pad) && !breaks(sh.sets[layer].clone())
+}
+
+/// Whether a cut of the via, placed on the pin, sits nearer to a line end of the metal below (the
+/// pin and the via's pad together) than a LEF58_EOLENCLOSURE rule of the cut layer allows. A line
+/// end: a boundary edge shorter than the rule's width with both corners convex; it counts where
+/// it faces away from the cut, over a stretch of the cut's edge.
+///
+/// DIVERGENCE, deliberate (D18 of the divergence register). The database keeps these rules as
+/// text only and nothing in the reference reads them. Only on a layer below the bottom routing
+/// layer, where no wire or patch can carry the metal further later.
+fn cut_is_too_near_a_line_end(pin: &Pin<'_>, sh: &Shapes, layer: usize, vd: &ViaDef, at: (i32, i32)) -> bool {
+    let cut_layer = &pin.cx.tech.layers[vd.cut];
+    if layer >= pin.cfg.bottom_routing_layer || cut_layer.eol_overhangs_below.is_empty() {
+        return false;
+    }
+    let mut metal = sh.sets[layer].clone();
+    for f in &vd.layer1_figs {
+        metal.insert_rect(shift(*f, at));
+    }
+    let edges = metal.boundary_edges();
+    // a corner is convex when the edge across it leaves toward the inside
+    let convex = |e: &Edge, end: i32| {
+        edges.iter().any(|o| {
+            o.vertical != e.vertical && o.line == end && o.low <= e.line && e.line <= o.high && if e.inner_increasing { o.low == e.line } else { o.high == e.line }
+        })
+    };
+    vd.cut_figs.iter().map(|f| shift(*f, at)).any(|c| {
+        let class = cut_layer.cut_class_of(c.dx().min(c.dy()), c.dx().max(c.dy())).checked_sub(1);
+        cut_layer.eol_overhangs_below.iter().filter(|r| r.class.is_none() || r.class == class).any(|r| {
+            edges.iter().any(|e| {
+                let (lo, hi, side_lo, side_hi) = if e.vertical { (c.yl, c.yh, c.xl, c.xh) } else { (c.xl, c.xh, c.yl, c.yh) };
+                let reach = if e.inner_increasing { side_lo - e.line } else { e.line - side_hi };
+                (0..r.overhang).contains(&reach) && e.low.max(lo) < e.high.min(hi) && e.high - e.low < r.eol_width && convex(e, e.low) && convex(e, e.high)
+            })
+        })
+    })
 }
 
 fn shift(r: Rect, p: (i32, i32)) -> Rect {
@@ -671,7 +718,7 @@ mod tests {
     fn shapes(t: &crate::tech::Tech, rects: &[(usize, Rect)]) -> Shapes {
         let mut sets = merge_pin_shapes(t, rects);
         let rects = sets.iter_mut().map(|s| s.rectangles()).collect();
-        Shapes { sets, rects, judge_area: true }
+        Shapes { sets, rects, judge_pad: true }
     }
 
     fn ap(point: (i32, i32), layer: usize) -> AccessPoint {
@@ -893,6 +940,34 @@ mod tests {
         assert!(!judged.is_empty() && judged.iter().all(fits), "{judged:?}");
         assert!(!aps(200, true).is_empty());
         assert_eq!(aps(200, true), aps(200, false));
+    }
+
+    /// D18 (LEF58_EOLENCLOSURE: past the cut's edge the metal below reaches at least the overhang
+    /// where it stops at an edge shorter than the EOL width). On a 180-wide pin ending at y 200 the
+    /// 170-square cut needs 50 past it, so it fits up to y 65. The pin's long sides are no line
+    /// end, nor is an end exactly the EOL width; an end in an inner corner is none either.
+    #[test]
+    fn a_cut_too_near_a_line_end_is_skipped_below_the_routing_layers() {
+        use crate::tech::EolOverhang;
+        let vias = |at: (i32, i32), bottom: usize, eol_width: i32, class: Option<usize>, pin_rects: &[Rect]| {
+            let mut t = tech();
+            t.layers[3].eol_overhangs_below.push(EolOverhang { class, eol_width, overhang: 50 });
+            let cx = Context::new(&t, &[]);
+            let (c, owner) = (Config { bottom_routing_layer: bottom, ..cfg(true) }, Owner::Net("n".into()));
+            let pin = Pin { cx: &cx, cfg: &c, kind: TermKind::StdCell, is_block: false, boundary: None, target: &[], owner: &owner, via_target: None, avoid: None };
+            let mut a = ap(at, 2);
+            filter_via_access(&pin, &shapes(&t, &pin_rects.iter().map(|&r| (2, r)).collect::<Vec<_>>()), &mut a, true, &mut None);
+            a.vias.len()
+        };
+        let pin = [Rect::new(-90, -800, 90, 200)];
+        assert_eq!(vias((0, 65), 4, 181, None, &pin), 1, "exactly the overhang past the cut");
+        assert_eq!(vias((0, 70), 4, 181, None, &pin), 0, "one grid step less");
+        assert_eq!(vias((0, 115), 4, 181, None, &pin), 0, "flush with the end");
+        assert_eq!(vias((0, 70), 4, 180, None, &pin), 1, "an end of the EOL width is no line end");
+        assert_eq!(vias((0, 70), 2, 181, None, &pin), 1, "a layer wires reach: a wire can carry the metal further");
+        assert_eq!(vias((0, 70), 4, 181, Some(7), &pin), 1, "a rule of another cut class");
+        let inner = [pin[0], Rect::new(90, -800, 400, 300)];
+        assert_eq!(vias((0, 70), 4, 181, None, &inner), 1, "one corner of the end is an inner one");
     }
 
     /// Vias are ordered by how far their lower shape sticks out of the pin: on a 300-wide pin the

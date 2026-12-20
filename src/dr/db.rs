@@ -1708,6 +1708,24 @@ LAYER M2\n  TYPE ROUTING ;\n  DIRECTION VERTICAL ;\n  PITCH 0.12 ;\n  WIDTH 0.04
         assert!(n.contains("layer V1: LEF58_VIACLUSTER (2 statement(s))") && n.contains("NOT checked during routing"), "{n}");
     }
 
+    /// D18: pin access reads a cut layer's LEF58_EOLENCLOSURE for the metal below: the rules with no
+    /// side or BELOW, on every cut edge. One for the metal above, on one kind of edge only, with an
+    /// exact overhang or of a class the layer does not have is left out.
+    #[test]
+    fn line_end_enclosure_rules_on_the_metal_below_are_read_for_pin_access() {
+        use crate::tech::EolOverhang;
+        let rules = "EOLENCLOSURE 0.06 CUTCLASS CA BELOW 0.01 ; EOLENCLOSURE 0.07 0.015 ; EOLENCLOSURE 0.06 CUTCLASS CA ABOVE 0.02 ; \
+            EOLENCLOSURE 0.06 CUTCLASS CB SHORTEDGEONLY 0.03 ; EOLENCLOSURE 0.06 CUTCLASS CA 0.02 0.0 ; EOLENCLOSURE 0.06 CUTCLASS CX BELOW 0.02 ;";
+        let lef = LEF.replace("CUTCLASS CA WIDTH 0.04 ;", "CUTCLASS CA WIDTH 0.04 ; CUTCLASS CB WIDTH 0.04 LENGTH 0.08 ;");
+        let lef = lef.replace("PROPERTY LEF58_VIACLUSTER", &format!("PROPERTY LEF58_EOLENCLOSURE \"{rules}\" ;\nPROPERTY LEF58_VIACLUSTER"));
+        assert!(lef.contains(rules), "the rules are in the technology");
+        let tech = crate::tech::read::tech(&db(&lef)).expect("tech");
+        let v1 = tech.layers.iter().find(|l| l.name == "V1").expect("V1 is read");
+        let ca = v1.cut_classes.iter().position(|c| c.name == "CA");
+        assert_eq!(v1.eol_overhangs_below, [EolOverhang { class: ca, eol_width: 60, overhang: 10 }, EolOverhang { class: None, eol_width: 70, overhang: 15 }]);
+        assert!(ca.is_some());
+    }
+
     /// A technology without unparsed properties lists none.
     #[test]
     fn a_technology_without_unparsed_properties_lists_none() {
