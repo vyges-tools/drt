@@ -1333,12 +1333,11 @@ pub mod read {
     }
 
     /// io's code and branch name for an ADJACENTCUTS clause it skips ([`adjacent_cuts_rule`]):
-    /// EXACTALIGNED DRT-45, EXCEPTSAMEPGNET DRT-46, CUTCLASS … TO ALL DRT-48 (named "TO ALL"),
+    /// EXACTALIGNED DRT-45, CUTCLASS … TO ALL DRT-48 (named "TO ALL"),
     /// SIDEPARALLELOVERLAP DRT-51, SAMEMASK DRT-52. None for any other clause.
     pub fn adjacent_cuts_skip_code(clause: &str) -> Option<(u16, &'static str)> {
         match clause {
             "ADJACENTCUTS EXACTALIGNED" => Some((45, "EXACTALIGNED")),
-            "ADJACENTCUTS EXCEPTSAMEPGNET" => Some((46, "EXCEPTSAMEPGNET")),
             "ADJACENTCUTS CUTCLASS TO ALL" => Some((48, "TO ALL")),
             "ADJACENTCUTS SIDEPARALLELOVERLAP" => Some((51, "SIDEPARALLELOVERLAP")),
             "ADJACENTCUTS SAMEMASK" => Some((52, "SAMEMASK")),
@@ -1347,7 +1346,7 @@ pub mod read {
     }
 
     /// io's ADJACENTCUTS branch for LEF58 cut spacing rule `k` of cut layer `layer`: EXACTALIGNED,
-    /// EXCEPTSAMEPGNET, CUTCLASS … TO ALL, SIDEPARALLELOVERLAP and SAMEMASK, tested in that order,
+    /// CUTCLASS … TO ALL, SIDEPARALLELOVERLAP and SAMEMASK, tested in that order,
     /// skip the rule (io warns and drops it); otherwise io keeps the spacing, CENTERTOCENTER, the
     /// adjacent-cut count, TWOCUTS, the WITHIN value(s), the class (none when the rule names none)
     /// and NOPRL.
@@ -1358,10 +1357,14 @@ pub mod read {
     /// but this engine does not model: SAMENET (the rule would join the same-net list, which
     /// changes how the different-net rules judge one net), SAMEMETAL or SAMEVIA and TWOCUTS
     /// SAMECUT (kept by io, read by no check).
+    ///
+    /// Divergence, by decision: an EXCEPTSAMEPGNET rule is kept, where the reference drops it whole
+    /// (DRT-46) and leaves cuts of signal nets unjudged. Its exemption, two cuts of one supply net,
+    /// needs nothing here: a supply net that is not special is refused
+    /// ([`crate::dr::db::ta_design`]), so its cuts are fixed, and two fixed cuts are no marker.
     pub fn adjacent_cuts_rule(db: &Db, layer: &str, k: usize, classes: &[CutClass]) -> Result<Lef58CutRule, &'static str> {
-        let skipped: [(bool, &'static str); 5] = [
+        let skipped: [(bool, &'static str); 4] = [
             (db.cutspacingrule_is_exact_aligned(layer, k), "ADJACENTCUTS EXACTALIGNED"),
-            (db.cutspacingrule_is_except_same_pgnet(layer, k), "ADJACENTCUTS EXCEPTSAMEPGNET"),
             (db.cutspacingrule_is_cut_class_to_all(layer, k), "ADJACENTCUTS CUTCLASS TO ALL"),
             (db.cutspacingrule_is_side_parallel_overlap(layer, k), "ADJACENTCUTS SIDEPARALLELOVERLAP"),
             (db.cutspacingrule_is_same_mask(layer, k), "ADJACENTCUTS SAMEMASK"),

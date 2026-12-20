@@ -143,8 +143,8 @@ outside the routing grid, which the reference indexes past its grid, OpenROAD is
 non-end-of-line convex corner of the metal on another layer (`SPACING s LAYER l CUTCLASS c
 CONCAVECORNER`, its plain form, and `SPACING s LAYER l CUTCLASS c NONEOLCONVEXCORNER w [MINLENGTH
 m]`), and LEF58 cut spacing with adjacent cuts (`SPACING s [CENTERTOCENTER] ADJACENTCUTS n
-[TWOCUTS t] WITHIN w [CUTCLASS c] [NOPRL]`; with `EXACTALIGNED`, `EXCEPTSAMEPGNET`, `TO ALL`,
-`SIDEPARALLELOVERLAP` or `SAMEMASK` the rule is skipped with a warning, as the reference skips
+[TWOCUTS t] WITHIN w [EXCEPTSAMEPGNET] [CUTCLASS c] [NOPRL]`; with `EXCEPTSAMEPGNET` two cuts of
+one power or ground net are exempt; with `EXACTALIGNED`, `TO ALL`, `SIDEPARALLELOVERLAP` or `SAMEMASK` the rule is skipped with a warning, as the reference skips
 it; with two `WITHIN` values (`WITHIN w1 w2`) `w1` is a lower bound, below which a cut other
 than the checked one is not counted, and `w2` the upper bound, as the reference reads them since
 OpenROAD #12260; every other LEF58 cut spacing form is refused), and
@@ -232,8 +232,8 @@ and `LEF58_MINIMUMCUT`): DRT-400, DRT-401 and DRT-403 for an end-of-line rule wi
 `EXCEPTEXACTWIDTH`, `FILLCONCAVECORNER` or `EQUALRECTWIDTH`; DRT-311 to DRT-316 for a `LEF58_AREA`
 rule with `EXCEPTMINWIDTH`, `EXCEPTEDGELENGTH`, `EXCEPTMINSIZE`, `EXCEPTSTEP`, `MASK` or `LAYER`;
 DRT-317 to DRT-319 for a `LEF58_MINIMUMCUT` rule with `AREA`, `SAMEMETALOVERLAP` or
-`FULLYENCLOSED`; DRT-45, DRT-46, DRT-48, DRT-51 and DRT-52 for an `ADJACENTCUTS` rule with
-`EXACTALIGNED`, `EXCEPTSAMEPGNET`, `TO ALL`, `SIDEPARALLELOVERLAP` or `SAMEMASK`. A rule with two of
+`FULLYENCLOSED`; DRT-45, DRT-48, DRT-51 and DRT-52 for an `ADJACENTCUTS` rule with
+`EXACTALIGNED`, `TO ALL`, `SIDEPARALLELOVERLAP` or `SAMEMASK`. A rule with two of
 these clauses gets one line, for the first the reference tests.
 
 Skipped the same way: a LEF58 cut spacing `LAYER` rule with no cut class
@@ -271,6 +271,10 @@ not reach the routes still match the unpatched reference.
   and drops it (upstream OpenROAD issue #12176). This router converts it as the fixed reference
   does, taking the count of the first default via, below then above, whose cut class is named; a
   default via with no cut class is refused.
+
+- **`ADJACENTCUTS … EXCEPTSAMEPGNET`.** The reference skips the whole rule with a warning (DRT-46),
+  so vias of signal nets may be placed closer than it allows. This router checks the rule and
+  leaves out only what the clause names: two cuts of one power or ground net.
 
 - **A via pad on a pin below the routing layers.** A layer's `LEF58_AREA … EXCEPTRECTANGLE` rule
   spares a small pin as long as the pin is a rectangle; a via pad that sticks out of it ends that,

@@ -260,7 +260,7 @@ impl SkippedRule {
 /// EXCEPTMINSIZE, EXCEPTSTEP, MASK, LAYER), then each LEF58_MINSTEP rule io skips
 /// ([`crate::tech::read::lef58_min_step_skipped`]: MAXEDGES above 1), then on each cut layer each LEF58
 /// cut spacing ADJACENTCUTS rule io skips ([`crate::tech::read::adjacent_cuts_rule`]:
-/// EXACTALIGNED, EXCEPTSAMEPGNET, TO ALL, SIDEPARALLELOVERLAP, SAMEMASK) and each LAYER rule with
+/// EXACTALIGNED, TO ALL, SIDEPARALLELOVERLAP, SAMEMASK) and each LAYER rule with
 /// no CUTCLASS (kept by io, never checked by the reference's GC) — routed as the
 /// reference routes it, without the rule, but warned about. ⛔ Not enforced and not emulated: the
 /// reference checks these as a plain end-of-line rule with WITHIN 0 (upstream OpenROAD issue
@@ -513,7 +513,8 @@ pub fn set_markers(db: &Db, tech: &Tech) -> Result<Vec<Marker>, String> {
     Ok(out)
 }
 
-/// Refuses (`Err`) a special wire with no shape type: its ends would extend by half its width,
+/// Refuses (`Err`) a power or ground net that is not special, as the reference does when it reads
+/// the design (DRT-0305), and a special wire with no shape type: its ends would extend by half its width,
 /// which the stored box does not show.
 pub fn ta_design(db: &Db, tech: &Tech, masters: &HashMap<String, Master>, insts: &[DesignInst], ports: &[DesignPort]) -> Result<TaDesign, String> {
     let mut nets = Vec::new();
@@ -524,8 +525,12 @@ pub fn ta_design(db: &Db, tech: &Tech, masters: &HashMap<String, Master>, insts:
             special.push(n);
             continue;
         }
+        let sig = db.net_get_sig_type(&n);
+        if matches!(sig.as_str(), "POWER" | "GROUND") {
+            return Err(format!("net {n} of signal type {sig} is not a special net: supply nets are not routed (the reference stops with DRT-0305)"));
+        }
         net_index.insert(n.clone(), nets.len());
-        nets.push(TaNet { is_clock: db.net_get_sig_type(&n) == "CLOCK", name: n, ndr: None });
+        nets.push(TaNet { is_clock: sig == "CLOCK", name: n, ndr: None });
     }
     let mut fixed: Vec<Vec<(Rect, Fixed)>> = vec![Vec::new(); tech.layers.len()];
     let mut owners: Vec<Vec<Owner>> = vec![Vec::new(); tech.layers.len()];
@@ -889,7 +894,7 @@ mod skipped_rule_tests {
     }
 
     /// Rule (io `setCutLayerProperties`, ADJACENTCUTS branch): EXACTALIGNED DRT-45,
-    /// EXCEPTSAMEPGNET 46, CUTCLASS … TO ALL 48 (named "TO ALL"), SIDEPARALLELOVERLAP 51, SAMEMASK
+    /// CUTCLASS … TO ALL 48 (named "TO ALL"), SIDEPARALLELOVERLAP 51, SAMEMASK
     /// 52, tested in that order, the first that holds warns "Unsupported branch X in LEF58_SPACING
     /// ADJACENTCUTS for layer L, skipping rule." once per rule. Witnessed by
     /// reading-skip-log-witness (c45 … c52, c4552, c5246).
@@ -899,7 +904,6 @@ mod skipped_rule_tests {
         let v1 = [
             p("WITHIN 0.12 CUTCLASS CA SAMEMASK"),
             p("EXACTALIGNED 1 WITHIN 0.12 CUTCLASS CA SAMEMASK"),
-            p("WITHIN 0.12 EXCEPTSAMEPGNET CUTCLASS CA"),
             p("WITHIN 0.12 CUTCLASS CA TO ALL"),
             p("WITHIN 0.12 CUTCLASS CA SIDEPARALLELOVERLAP"),
             p("WITHIN 0.12 CUTCLASS CA"),
@@ -910,7 +914,7 @@ mod skipped_rule_tests {
         let w = |id: u16, b: &str| (id, format!("Unsupported branch {b} in LEF58_SPACING ADJACENTCUTS for layer V1, skipping rule."));
         assert_eq!(
             crate::tech::read::lef58_cut_spacing_skip_warnings(&d, "V1", &classes),
-            [w(52, "SAMEMASK"), w(45, "EXACTALIGNED"), w(46, "EXCEPTSAMEPGNET"), w(48, "TO ALL"), w(51, "SIDEPARALLELOVERLAP")]
+            [w(52, "SAMEMASK"), w(45, "EXACTALIGNED"), w(48, "TO ALL"), w(51, "SIDEPARALLELOVERLAP")]
         );
     }
 
@@ -1547,7 +1551,7 @@ mod skipped_rule_tests {
             ("SPACING 0.07 LAYER M2 CUTCLASS CA CONCAVECORNER ;", 1),
             ("SPACING 0.1 CENTERTOCENTER ADJACENTCUTS 2 WITHIN 0.12 CUTCLASS CA ;", 1),
             ("SPACING 0.07 LAYER M2 ;", 0),
-            ("SPACING 0.1 CENTERTOCENTER ADJACENTCUTS 2 WITHIN 0.12 EXCEPTSAMEPGNET CUTCLASS CA ;", 0),
+            ("SPACING 0.1 CENTERTOCENTER ADJACENTCUTS 2 WITHIN 0.12 EXCEPTSAMEPGNET CUTCLASS CA ;", 1),
         ] {
             let d = db("sn-mix", "", &format!("{}{}", eol(checked), eol("SPACING 0.07 SAMENET LAYER M1 ;")));
             let (skipped, refused, _) = census(&d);
@@ -1583,18 +1587,56 @@ mod skipped_rule_tests {
         assert_eq!(l[2], Lef58CutSpacing::AdjacentCuts(AdjacentCuts { spacing: 80, center_to_center: false, adjacent_cuts: 3, two_cuts: Some(1), within: 110, within1: None, class: 0, no_prl: true }));
     }
 
-    /// Rule (reference io `setCutLayerProperties`, ADJACENTCUTS): EXACTALIGNED, EXCEPTSAMEPGNET,
-    /// TO ALL, SIDEPARALLELOVERLAP and SAMEMASK each make io warn and skip the rule, tested in
+    /// Rule (LEF, EXCEPTSAMEPGNET): the spacing holds for every pair of cuts but two of one power
+    /// or ground net. By decision the rule is KEPT: the reference warns DRT-46 and drops it, so vias
+    /// of signal nets are placed too close and nothing says so. Supply cuts are fixed shapes, never
+    /// a marker between them.
+    #[test]
+    fn an_adjacent_cuts_rule_with_except_same_pg_net_is_kept() {
+        use crate::tech::{AdjacentCuts, Lef58CutSpacing};
+        let d = db("adj-pg", "", &eol("SPACING 0.1 CENTERTOCENTER ADJACENTCUTS 3 TWOCUTS 2 WITHIN 0.11 EXCEPTSAMEPGNET CUTCLASS CA ;"));
+        let (skipped, refused, _) = census(&d);
+        assert!(skipped.is_empty() && refused.is_empty(), "{skipped:?} {refused:?}");
+        let tech = crate::tech::read::tech(&d).expect("tech");
+        let v1 = &tech.layers[tech.layer_num("V1").expect("V1")];
+        assert!(crate::tech::read::lef58_cut_spacing_skip_warnings(&d, "V1", &v1.cut_classes).is_empty());
+        let want = AdjacentCuts {
+            spacing: 100, center_to_center: true, adjacent_cuts: 3, two_cuts: Some(2), within: 110, within1: None, class: 1, no_prl: false,
+        };
+        assert_eq!(v1.lef58_cut_spacing, [Lef58CutSpacing::AdjacentCuts(want)]);
+    }
+
+    /// Rule (reference io `addNet`): a power or ground net that is not special stops the read
+    /// (DRT-0305, "not routable ... Move to special nets"); special ones, and signal nets, are read.
+    #[test]
+    fn a_supply_net_that_is_not_special_is_refused() {
+        for (nets, ok) in [
+            ("SPECIALNETS 1 ;\n- P + USE POWER ;\nEND SPECIALNETS\nNETS 1 ;\n- S + USE SIGNAL ;\nEND NETS\n", true),
+            ("NETS 1 ;\n- P + USE POWER ;\nEND NETS\n", false),
+            ("NETS 1 ;\n- G + USE GROUND ;\nEND NETS\n", false),
+        ] {
+            let mut d = db("supply-net", "", "");
+            let def = format!("VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 2000 2000 ) ;\n{nets}END DESIGN\n");
+            let path = std::env::temp_dir().join(format!("vyges-drt-supply-{}.def", std::process::id()));
+            std::fs::write(&path, def).expect("write def");
+            d.read_def(&path, "default").expect("read def");
+            let _ = std::fs::remove_file(&path);
+            let tech = crate::tech::read::tech(&d).expect("tech");
+            let got = super::ta_design(&d, &tech, &std::collections::HashMap::new(), &[], &[]);
+            assert_eq!(got.is_ok(), ok, "{nets}");
+            assert!(ok || got.is_err_and(|e| e.contains("DRT-0305")), "{nets}");
+        }
+    }
+
+    /// Rule (reference io `setCutLayerProperties`, ADJACENTCUTS): EXACTALIGNED, TO ALL, SIDEPARALLELOVERLAP and SAMEMASK each make io warn and skip the rule, tested in
     /// that order; SKIPPED here too (warned, not refused, not in the layer's list).
     #[test]
     fn the_adjacent_cuts_forms_io_skips_are_skipped() {
         for (rule, clause) in [
             ("SPACING 0.1 ADJACENTCUTS 2 EXACTALIGNED 1 WITHIN 0.12 EXCEPTSAMEPGNET CUTCLASS CA ;", "ADJACENTCUTS EXACTALIGNED"),
-            ("SPACING 0.1 CENTERTOCENTER ADJACENTCUTS 2 WITHIN 0.12 EXCEPTSAMEPGNET CUTCLASS CA ;", "ADJACENTCUTS EXCEPTSAMEPGNET"),
             ("SPACING 0.1 ADJACENTCUTS 2 WITHIN 0.12 CUTCLASS CA TO ALL ;", "ADJACENTCUTS CUTCLASS TO ALL"),
             ("SPACING 0.1 ADJACENTCUTS 2 WITHIN 0.12 CUTCLASS CA SIDEPARALLELOVERLAP ;", "ADJACENTCUTS SIDEPARALLELOVERLAP"),
             ("SPACING 0.1 ADJACENTCUTS 2 WITHIN 0.12 CUTCLASS CA SAMEMASK ;", "ADJACENTCUTS SAMEMASK"),
-            ("SPACING 0.1 SAMENET ADJACENTCUTS 2 WITHIN 0.12 EXCEPTSAMEPGNET CUTCLASS CA ;", "ADJACENTCUTS EXCEPTSAMEPGNET"),
         ] {
             let d = db("adj-skip", "", &eol(rule));
             let (skipped, refused, _) = census(&d);
