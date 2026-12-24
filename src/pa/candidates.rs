@@ -109,8 +109,7 @@ pub fn track_coords(tech: &Tech, tracks: &[TrackPattern]) -> Vec<BTreeMap<i32, A
         let mut prev = i32::MAX;
         for &cur in layer.keys() {
             if cur > prev {
-                let half = (i64::from(cur) + i64::from(prev)) / 2 / i64::from(mg) * i64::from(mg);
-                let half = half as i32;
+                let half = half_track(prev, cur, mg);
                 if half != cur && half != prev {
                     halves.push(half);
                 }
@@ -316,6 +315,16 @@ fn gen_on_track(coords: &mut BTreeMap<i32, ApType>, track: &BTreeMap<i32, ApType
     }
 }
 
+/// The middle of two tracks, rounded toward zero to the manufacturing grid.
+fn half_track(prev: i32, cur: i32, mg: i32) -> i32 {
+    ((i64::from(cur) + i64::from(prev)) / 2 / i64::from(mg) * i64::from(mg)) as i32
+}
+
+/// The middle of `[low, high]`, rounded toward zero to the manufacturing grid.
+fn centre(low: i32, high: i32, mg: i32) -> i32 {
+    (low + high) / 2 / mg * mg
+}
+
 /// Unless three on-track coordinates already lie in `[low, high]`, the middle,
 /// rounded down to the manufacturing grid.
 fn gen_centered(tech: &Tech, coords: &mut BTreeMap<i32, ApType>, low: i32, high: i32) {
@@ -324,7 +333,7 @@ fn gen_centered(tech: &Tech, coords: &mut BTreeMap<i32, ApType>, low: i32, high:
         return;
     }
     let mg = tech.manufacturing_grid;
-    let c = (low + high) / 2 / mg * mg;
+    let c = centre(low, high, mg);
     let e = coords.entry(c).or_insert(ApType::Center);
     *e = (*e).min(ApType::Center);
 }
@@ -354,6 +363,10 @@ fn gen_enclosed_boundary(cx: &Context<'_>, coords: &mut BTreeMap<i32, ApType>, r
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "../proofs/candidates.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

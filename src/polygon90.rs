@@ -721,6 +721,10 @@ fn max_cover_path(out: &mut Vec<Rect>, nodes: &mut [Node], start: usize, rect_in
     }
 }
 
+#[cfg(kani)]
+#[path = "proofs/polygon90.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

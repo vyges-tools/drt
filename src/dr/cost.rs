@@ -115,6 +115,16 @@ fn box_box_d2(a: &Rect, b: &Rect) -> (i64, i32, i32) {
     (cx * cx + cy * cy, dx, dy)
 }
 
+/// The squares of side `bloat` outward from each corner: lower left, upper left, upper right, lower right.
+fn corner_squares(b: &Rect, bloat: i32) -> [Rect; 4] {
+    [
+        Rect { xl: b.xl - bloat, yl: b.yl - bloat, xh: b.xl, yh: b.yl },
+        Rect { xl: b.xl - bloat, yl: b.yh, xh: b.xl, yh: b.yh + bloat },
+        Rect { xl: b.xh, yl: b.yh, xh: b.xh + bloat, yh: b.yh + bloat },
+        Rect { xl: b.xh, yl: b.yl - bloat, xh: b.xh + bloat, yh: b.yl },
+    ]
+}
+
 fn overlaps(a: &Rect, b: &Rect) -> bool {
     a.xl < b.xh && b.xl < a.xh && a.yl < b.yh && b.yl < a.yh
 }
@@ -449,13 +459,7 @@ impl CostWorker<'_, '_> {
             if c2c_trace() {
                 eprintln!("c2m|{}|{l}|{z}|{}|{},{},{},{}|{k}|{}|{bloat}", self.c2c_grid(), mod_cost_code(t), b.xl, b.yl, b.xh, b.yh, sx.max(sy));
             }
-            let corners = [
-                Rect { xl: b.xl - bloat, yl: b.yl - bloat, xh: b.xl, yh: b.yl },
-                Rect { xl: b.xl - bloat, yl: b.yh, xh: b.xl, yh: b.yh + bloat },
-                Rect { xl: b.xh, yl: b.yh, xh: b.xh + bloat, yh: b.yh + bloat },
-                Rect { xl: b.xh, yl: b.yl - bloat, xh: b.xh + bloat, yh: b.yl },
-            ];
-            for bx in &corners {
+            for bx in &corner_squares(b, bloat) {
                 self.mod_corner_to_corner_spacing_helper(bx, z, t);
             }
         }
@@ -1433,6 +1437,10 @@ fn init_maze_cost_planar_term(w: &mut CostWorker<'_, '_>, ext_box: &Rect) {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "../proofs/cost.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

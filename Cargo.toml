@@ -61,3 +61,7 @@ vyges-opendb-lib = { path = "../vyges-tools-opendb-lib" }
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# `kani` is set by `cargo kani` only: the proofs in src/proofs/.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
