@@ -43,9 +43,9 @@ pub enum RipUp {
 
 /// The rip-up mode an iteration runs: in an incremental run (some nets routed before routing
 /// began) the first three iterations (0–2) rip up only the other nets where the strategy rips up
-/// everything.
-pub fn effective_ripup(row: RipUp, incremental: bool, iter: usize) -> RipUp {
-    if row == RipUp::All && incremental && iter <= 2 {
+/// everything; with a FIXED net in the design (`has_fixed`) every such iteration does.
+pub fn effective_ripup(row: RipUp, incremental: bool, has_fixed: bool, iter: usize) -> RipUp {
+    if row == RipUp::All && (has_fixed || (incremental && iter <= 2)) {
         RipUp::Incr
     } else {
         row
@@ -62,9 +62,10 @@ pub fn first_ripped(ripup: RipUp, pins: usize, routed_before: bool) -> bool {
     }
 }
 
-/// Whether a marker may NOT rip up a worker net: in an incremental iteration, a net routed before.
-pub fn ripup_pinned(ripup: RipUp, routed_before: bool) -> bool {
-    ripup == RipUp::Incr && routed_before
+/// Whether a marker may NOT rip up a worker net (`FlexDRWorker::canRipup`): a FIXED net in every
+/// iteration; in an incremental one, a net routed before.
+pub fn ripup_pinned(ripup: RipUp, routed_before: bool, fixed: bool) -> bool {
+    fixed || (ripup == RipUp::Incr && routed_before)
 }
 
 /// One strategy row.
@@ -695,9 +696,12 @@ mod tests {
     // the strategy rips up everything; later rows, and other modes, as the strategy says.
     #[test]
     fn an_incremental_run_rips_up_incrementally_in_its_first_three_iterations() {
-        assert_eq!((0..4).map(|i| effective_ripup(RipUp::All, true, i)).collect::<Vec<_>>(), vec![RipUp::Incr, RipUp::Incr, RipUp::Incr, RipUp::All]);
-        assert_eq!(effective_ripup(RipUp::All, false, 0), RipUp::All);
-        assert_eq!(effective_ripup(RipUp::Drc, true, 1), RipUp::Drc);
+        assert_eq!((0..4).map(|i| effective_ripup(RipUp::All, true, false, i)).collect::<Vec<_>>(), vec![RipUp::Incr, RipUp::Incr, RipUp::Incr, RipUp::All]);
+        assert_eq!(effective_ripup(RipUp::All, false, false, 0), RipUp::All);
+        assert_eq!(effective_ripup(RipUp::Drc, true, false, 1), RipUp::Drc);
+        // A FIXED net: in every iteration that would rip up everything, and only there.
+        assert_eq!(effective_ripup(RipUp::All, true, true, 40), RipUp::Incr);
+        assert_eq!(effective_ripup(RipUp::Drc, true, true, 4), RipUp::Drc);
     }
 
     // Rule: the first queue takes, ripping up everything, nets with more than one pin;
@@ -711,8 +715,16 @@ mod tests {
     // Rule: in an incremental iteration a marker may not rip up a net routed before.
     #[test]
     fn a_net_routed_before_is_pinned_only_incrementally() {
-        assert!(ripup_pinned(RipUp::Incr, true));
-        assert!(!ripup_pinned(RipUp::Incr, false) && !ripup_pinned(RipUp::Drc, true) && !ripup_pinned(RipUp::All, true));
+        assert!(ripup_pinned(RipUp::Incr, true, false));
+        assert!(!ripup_pinned(RipUp::Incr, false, false) && !ripup_pinned(RipUp::Drc, true, false) && !ripup_pinned(RipUp::All, true, false));
+    }
+
+    // Rule (`FlexDRWorker::canRipup`): a FIXED net is ripped up in no iteration, whatever its mode.
+    #[test]
+    fn a_fixed_net_is_always_pinned() {
+        for mode in [RipUp::Incr, RipUp::Drc, RipUp::All, RipUp::NearDrc, RipUp::ViaSwap] {
+            assert!(ripup_pinned(mode, true, true), "{mode:?}");
+        }
     }
     use crate::gc::Owner;
 

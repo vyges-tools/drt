@@ -116,6 +116,9 @@ pub struct QueueCtx<'a> {
     /// A worker net that may not be ripped up by a marker (an incremental run's nets routed
     /// before routing began).
     pub pinned: &'a dyn Fn(usize) -> bool,
+    /// A worker net whose wire is FIXED: its shapes are fixed ones to the check (`initDRObj`), so
+    /// two such nets against each other are no finding.
+    pub net_fixed: &'a dyn Fn(usize) -> bool,
 }
 
 /// The sort key of an owner or net: (kind, name, id), as the reroute queue orders them.
@@ -637,7 +640,8 @@ fn swap_walk(figs: &mut Vec<DrFig>, cut_of: &dyn Fn(usize) -> usize, secondary: 
 /// per design net, by id.
 fn flush_pending(gw: &mut Worker<'_>, q: &QueueCtx<'_>, nets: &[DrNet], state: &[NetState], pending: &mut Vec<usize>, held: &mut HeldPatches) {
     let mut ids: Vec<(usize, Owner)> = Vec::new();
-    for &i in pending.iter() {
+    // A FIXED net is never rerouted: its shapes stay the fixed ones the check began with.
+    for &i in pending.iter().filter(|&&i| !(q.net_fixed)(i)) {
         let o = Owner::Net((q.name)(i));
         if !ids.iter().any(|(_, x)| *x == o) {
             ids.push((nets[i].net, o));
@@ -1038,7 +1042,7 @@ fn move_to_nearest(layer: usize, origin: (i32, i32), offset: Rect, points: &[(i3
 /// shapes with its patches added.
 fn update_patched(gw: &mut Worker<'_>, q: &QueueCtx<'_>, nets: &[DrNet], state: &[NetState], pw: &[(usize, PatchWire)]) {
     let mut ids: Vec<(usize, Owner)> = Vec::new();
-    for (ni, p) in pw {
+    for (ni, p) in pw.iter().filter(|(ni, _)| !(q.net_fixed)(*ni)) {
         if !ids.iter().any(|(_, o)| *o == p.owner) {
             ids.push((nets[*ni].net, p.owner.clone()));
         }
@@ -1234,10 +1238,11 @@ fn check_init<'t>(q: &QueueCtx<'t>, nets: &[DrNet], state: &[NetState], dump: Op
     }
     // Worker nets' shapes in worker order (their owners created after the design's).
     for (_, owner) in &owners {
+        let fixed = (0..nets.len()).any(|i| (q.net_fixed)(i) && Owner::Net((q.name)(i)) == *owner);
         gw.ensure_owner(owner);
         let (route, taper) = owner_route(q, nets, state, owner);
         for (l, b) in route {
-            gw.add(owner, l, b, false);
+            gw.add(owner, l, b, fixed);
         }
         for (l, b, t) in taper {
             gw.add_taper(owner, l, b, t);
@@ -1549,7 +1554,7 @@ mod tests {
         let no_pins = |_: usize| Vec::new();
         let unpinned = |_: usize| false;
         let r = Rect::new(0, 0, 2000, 2000);
-        let q = QueueCtx { mcfg: &mcfg, route_box: r, drc_box: r, name: &name, net_ctx: &no_ctx, ndr: &no_ndr, max_ripup_avoids: &zero, is_supply: &no, inst_index: &idx, fixed: &[], pin_shapes: &no_pins, ndr_spacing: &no_sp, max_ndr_spacing: &[], marker_decay: 0.0, maze_end_iter: 1, markers_drive: true, pinned: &unpinned };
+        let q = QueueCtx { mcfg: &mcfg, route_box: r, drc_box: r, name: &name, net_ctx: &no_ctx, ndr: &no_ndr, max_ripup_avoids: &zero, is_supply: &no, inst_index: &idx, fixed: &[], pin_shapes: &no_pins, ndr_spacing: &no_sp, max_ndr_spacing: &[], marker_decay: 0.0, maze_end_iter: 1, markers_drive: true, pinned: &unpinned, net_fixed: &unpinned };
         let seg = |y: i32| DrFig::Seg { layer: 2, begin: (100, y), end: (900, y), width: 140, begin_ext: 70, end_ext: 70, bi: (0, 0, 0), ei: (0, 0, 0), tapered: false, begin_trunc: false, end_trunc: false };
         let net = |id: usize, n: usize, y: i32| DrNet { id, net: n, pins: vec![], num_pins_in: 0, pin_box: r, ext: vec![], route: vec![seg(y)] };
         let nets = vec![net(0, 0, 200), net(1, 0, 600), net(2, 1, 1000)];
@@ -1604,7 +1609,7 @@ mod tests {
         // Terminal 0 has an l2 shape on the patch; terminal 1 only an l4 one there.
         let pins = |t: usize| if t == 0 { vec![(2, Rect::new(900, 900, 1100, 1100))] } else { vec![(4, Rect::new(900, 900, 1100, 1100))] };
         let r = Rect::new(0, 0, 20000, 20000);
-        let q = QueueCtx { mcfg: &mcfg, route_box: r, drc_box: r, name: &name, net_ctx: &no_ctx, ndr: &no_ndr, max_ripup_avoids: &zero, is_supply: &no, inst_index: &idx, fixed: &[], pin_shapes: &pins, ndr_spacing: &no_sp, max_ndr_spacing: &[], marker_decay: 0.0, maze_end_iter: 1, markers_drive: true, pinned: &unpinned };
+        let q = QueueCtx { mcfg: &mcfg, route_box: r, drc_box: r, name: &name, net_ctx: &no_ctx, ndr: &no_ndr, max_ripup_avoids: &zero, is_supply: &no, inst_index: &idx, fixed: &[], pin_shapes: &pins, ndr_spacing: &no_sp, max_ndr_spacing: &[], marker_decay: 0.0, maze_end_iter: 1, markers_drive: true, pinned: &unpinned, net_fixed: &unpinned };
         // A vertical wire from (x, y0) to (x, y1), width 140, no end extension: box (x-70, y0, x+70, y1).
         let seg = |layer: usize, x: i32, y0: i32, y1: i32| DrFig::Seg { layer, begin: (x, y0), end: (x, y1), width: 140, begin_ext: 0, end_ext: 0, bi: (0, 0, 0), ei: (0, 0, 0), tapered: false, begin_trunc: false, end_trunc: false };
         let via = |x: i32, y: i32| DrFig::Via { via: 0, origin: (x, y), bi: (0, 0, 0), ei: (0, 0, 0), tapered: false, bottom_connected: false, top_connected: false, lonely: false };
@@ -1627,6 +1632,43 @@ mod tests {
         assert_eq!(own(vec![net(0, vec![], vec![], vec![1]), net(1, vec![], vec![], vec![0])]), Some(1), "a pin by its terminal shape on the layer");
         assert_eq!(own(vec![net(0, vec![], vec![via(1500, 1200)], vec![]), net(1, vec![], vec![via(1000, 1350)], vec![])]), Some(1), "a via by its l2 figure: net 0's wide l4 pad reaches the patch, its l2 pad does not");
         assert_eq!(own(vec![net(0, vec![], vec![seg(4, 1000, 1300, 3000)], vec![]), net(1, vec![], vec![seg(2, 1000, 1301, 3000)], vec![])]), None, "touching on another layer, one unit apart on the layer");
+    }
+
+    /// Rule (FlexGC_init `initDRObj`): the shapes of a net whose wire is FIXED are fixed to the
+    /// check. A short of two wires is found when one net or none is FIXED, not when both are —
+    /// also after an update of the nets' shapes.
+    #[test]
+    fn two_fixed_nets_against_each_other_are_no_finding() {
+        use crate::dr::rules::RuleTables;
+        let tech = crate::gc::tests::tech();
+        let rules = RuleTables::default();
+        let mcfg = MazeCfg { tech: &tech, rules: &rules, drc_cost: 8, marker_cost: 50, fixed_cost: 0, iter: 0, bottom_routing_layer: 2, top_routing_layer: 4, ripup_all: false };
+        let name = |i: usize| ["a", "b"][i].to_string();
+        let no_ctx = |_: usize| -> NetCtx<'_> { unreachable!("the check does not route") };
+        let no_ndr = |_: usize| None;
+        let zero = |_: usize| 0;
+        let no = |_: &str| false;
+        let idx = |_: &str| 0;
+        let no_sp = |_: usize| None;
+        let no_pins = |_: usize| Vec::new();
+        let unpinned = |_: usize| false;
+        let r = Rect::new(0, 0, 20000, 20000);
+        let seg = |x: i32| DrFig::Seg { layer: 2, begin: (x, 1000), end: (x, 5000), width: 140, begin_ext: 0, end_ext: 0, bi: (0, 0, 0), ei: (0, 0, 0), tapered: false, begin_trunc: false, end_trunc: false };
+        let net = |id: usize, x: i32| DrNet { id, net: id, pins: vec![], num_pins_in: 0, pin_box: r, ext: vec![], route: vec![seg(x)] };
+        let nets = vec![net(0, 1000), net(1, 1070)];
+        let state: Vec<NetState> = nets.iter().map(|n| NetState { reroutes: 0, ripup_avoids: 0, figs: n.route.clone(), ext: n.ext.clone() }).collect();
+        // How many of the nets, from the first, are FIXED.
+        let count = std::cell::Cell::new(0);
+        let is_fixed = |i: usize| i < count.get();
+        for (fixed, shorts) in [(0, true), (1, true), (2, false)] {
+            count.set(fixed);
+            let q = QueueCtx { mcfg: &mcfg, route_box: r, drc_box: r, name: &name, net_ctx: &no_ctx, ndr: &no_ndr, max_ripup_avoids: &zero, is_supply: &no, inst_index: &idx, fixed: &[], pin_shapes: &no_pins, ndr_spacing: &no_sp, max_ndr_spacing: &[], marker_decay: 0.0, maze_end_iter: 1, markers_drive: true, pinned: &unpinned, net_fixed: &is_fixed };
+            let mut gw = check_init(&q, &nets, &state, None);
+            let short = |m: &[Marker]| m.iter().any(|m| m.owners.len() == 2);
+            assert_eq!(short(gw.run()), shorts, "{fixed} FIXED");
+            flush_pending(&mut gw, &q, &nets, &state, &mut vec![0, 1], &mut HeldPatches::default());
+            assert_eq!(short(gw.run()), shorts, "after an update, {fixed} FIXED");
+        }
     }
 
     /// Rule (`checkMetalShape_addPatch`, its end): per area patch in order, the owner first — a

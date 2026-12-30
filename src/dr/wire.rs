@@ -13,6 +13,8 @@ pub struct InitialRouting {
     pub segs: Vec<crate::dr::cost::DrFig>,
     pub vias: Vec<crate::dr::cost::DrFig>,
     pub patches: Vec<crate::dr::cost::DrFig>,
+    /// The wire is FIXED (`frNet::isFixed`): the net is never ripped up and its wire never rewritten.
+    pub fixed: bool,
 }
 
 impl InitialRouting {

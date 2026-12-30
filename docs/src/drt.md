@@ -98,7 +98,7 @@ vyges-drt detailed_route --db placed_with_guides.odb --out routed.def
 
 The JSON report carries `status`, `out`, `iterations` (search-and-repair iterations run),
 `markers` (design-rule markers standing at the end), `nets_written`, `routed_before`,
-`rerouted`, `skipped_rules`, `lef58_not_checked` and `area_patches_dropped_no_owner` (below).
+`nets_fixed`, `rerouted`, `skipped_rules`, `lef58_not_checked` and `area_patches_dropped_no_owner` (below).
 
 `status` is `written` (routed with no marker standing, exit 0), `markers` (routed and written, but
 markers remain: exit 1, a finding rather than a pass), `vacuous`, `refused` (exit 3) or `error`
@@ -111,7 +111,9 @@ logs the same warning, routes nothing and writes the database back unchanged; th
 The routing layers are the block's minimum and maximum routing layers as the database holds them,
 and the non-default rules are the database's. **Incremental routing:** nets that already have wires
 in the database are kept. Their wires are read, the first three iterations reroute only the other
-nets, and the report counts both (`routed_before`, `rerouted`). A DEF alone cannot show which mode
+nets, and the report counts both (`routed_before`, `rerouted`). A net whose wire is `FIXED` in the
+DEF is never ripped up and keeps that wire exactly (`nets_fixed`): the way to hold clock wires
+while the nets around them are routed again. A DEF alone cannot show which mode
 ran, because rerouting everything writes the same DEF; the counts can.
 
 ### Limits
@@ -208,7 +210,7 @@ Refused rather than approximated: any other rule family or clause a layer carrie
 report's `reason`), among them LEF58 minimum step, `SPACINGTABLE INFLUENCE` and a
 metal-width via map; a layer whose via pads break
 its minimum step; a non-default rule with hard spacing, via
-generate rules or wire extension; FIXED wiring, or a routed net on a non-default rule, already in
+generate rules or wire extension; a routed net on a non-default rule, already in
 the database; and congested input guides. Past iteration 7 the router widens the clip of
 congested workers, and from iteration 23 rips up the nets near each marker (NEARDRC); both follow
 the reference, though no correlated design exercises them yet.

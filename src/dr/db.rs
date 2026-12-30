@@ -392,20 +392,23 @@ pub fn lef58_not_checked(db: &Db) -> Vec<UnparsedProperty> {
 }
 
 
-/// A regular net's routing read from the database (`None` without a wire). Refused: a FIXED wire
-/// (the router then rips up incrementally in every iteration), a wire type other than ROUTED, a
+/// A regular net's routing read from the database (`None` without a wire); a FIXED wire marks the
+/// net fixed (io `addNet`, by the wire's first path). Refused: a wire type other than these two, a
 /// block via (the reader would add the design's vias to the technology's), a layer or via the
 /// technology does not have.
 pub fn read_net_routing(db: &Db, tech: &Tech, net: &str) -> Result<Option<crate::dr::wire::InitialRouting>, String> {
     let recs = db.net_wire_decode(net).map_err(|e| e.to_string())?;
     let Some(first) = recs.first() else { return Ok(None) };
-    match first.strip_prefix("T|") {
-        Some("ROUTED") => {}
+    let fixed = match first.strip_prefix("T|") {
+        Some("ROUTED") => false,
+        Some("FIXED") => true,
         Some(t) => return Err(format!("net {net}: {t} wiring not modelled")),
         None => return Err(format!("net {net}: no wire type")),
-    }
+    };
     let ops = crate::dr::wire::wire_ops(&recs[1..])?;
-    crate::dr::wire::parse_wire(tech, &ops).map(Some).map_err(|e| format!("net {net}: {e}"))
+    let mut r = crate::dr::wire::parse_wire(tech, &ops).map_err(|e| format!("net {net}: {e}"))?;
+    r.fixed = fixed;
+    Ok(Some(r))
 }
 
 /// Each net's routing read from the database (`None` without a wire): what makes a run
@@ -603,11 +606,12 @@ pub fn ta_design(db: &Db, tech: &Tech, masters: &HashMap<String, Master>, insts:
 /// a via at its origin (a technology via by name, else the router's via written as a default
 /// block via the first time it is used: its above, cut, then below rectangles); a patch as a
 /// rectangle about its origin. Then [`port_stacks`], appended to their nets' wires. `tech_vias`:
-/// how many of the technology's vias come from the database (the rest the router made).
+/// how many of the technology's vias come from the database (the rest the router made). A net
+/// `is_fixed` names keeps the wire it has (`updateDbConn` skips it).
 ///
 /// ⚠️ Divergence, refused nowhere yet: the reference first removes every non-FIXED wire of EVERY
-/// net and keeps FIXED ones; here only the nets written are replaced (a FIXED wire included).
-pub fn write_routes(db: &mut Db, tech: &Tech, tech_vias: usize, d: &crate::dr::design::DesignRoutes, names: &[String], has_ndr: &dyn Fn(usize) -> bool) -> Result<(), String> {
+/// net; here only the nets written are replaced.
+pub fn write_routes(db: &mut Db, tech: &Tech, tech_vias: usize, d: &crate::dr::design::DesignRoutes, names: &[String], has_ndr: &dyn Fn(usize) -> bool, is_fixed: &dyn Fn(usize) -> bool) -> Result<(), String> {
     let per = crate::dr::design::net_shapes(d);
     let mut wires: std::collections::BTreeMap<usize, NetWire> = std::collections::BTreeMap::new();
     for (&net, (shapes, _)) in &per {
@@ -652,7 +656,7 @@ pub fn write_routes(db: &mut Db, tech: &Tech, tech_vias: usize, d: &crate::dr::d
         }
     }
     port_stacks(db, tech, tech_vias, names, &mut wires)?;
-    for (net, w) in &wires {
+    for (net, w) in wires.iter().filter(|(n, _)| !is_fixed(**n)) {
         db.net_write_wire(&names[*net], &w.ops, &w.names).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -1626,6 +1630,26 @@ mod skipped_rule_tests {
             assert_eq!(got.is_ok(), ok, "{nets}");
             assert!(ok || got.is_err_and(|e| e.contains("DRT-0305")), "{nets}");
         }
+    }
+
+    /// Rule (reference io `addNet`): a net whose wire is FIXED is read as routed and fixed, a ROUTED
+    /// one as routed only; any other wiring (COVER) is refused.
+    #[test]
+    fn a_fixed_wire_is_read_and_marks_its_net() {
+        let mut d = db("fixed-wire", "", "");
+        let wire = |n: &str, kind: &str, y: i32| format!("- {n} + {kind} M1 ( 100 {y} ) ( 900 {y} ) ;\n");
+        let def = format!("VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 2000 2000 ) ;\nNETS 4 ;\n{}{}{}- N ;\nEND NETS\nEND DESIGN\n",
+            wire("R", "ROUTED", 100), wire("F", "FIXED", 300), wire("C", "COVER", 500));
+        let path = std::env::temp_dir().join(format!("vyges-drt-fixed-{}.def", std::process::id()));
+        std::fs::write(&path, def).expect("write def");
+        d.read_def(&path, "default").expect("read def");
+        let _ = std::fs::remove_file(&path);
+        let tech = crate::tech::read::tech(&d).expect("tech");
+        let got = |n: &str| super::read_net_routing(&d, &tech, n);
+        let (r, f) = (got("R").expect("read").expect("routed"), got("F").expect("read").expect("routed"));
+        assert!(r.has_wire() && !r.fixed && f.has_wire() && f.fixed);
+        assert!(got("N").expect("read").is_none());
+        assert!(got("C").is_err_and(|e| e.contains("COVER")));
     }
 
     /// Rule (reference io `setCutLayerProperties`, ADJACENTCUTS): EXACTALIGNED, TO ALL, SIDEPARALLELOVERLAP and SAMEMASK each make io warn and skip the rule, tested in

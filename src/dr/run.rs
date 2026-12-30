@@ -74,6 +74,8 @@ pub struct Summary {
     pub nets_written: usize,
     /// Nets routed before routing began (an incremental run), and the nets any worker rerouted.
     pub routed_before: usize,
+    /// Of those, the nets with a FIXED wire: kept as they were.
+    pub nets_fixed: usize,
     pub rerouted: usize,
     /// Rules the technology carries that were SKIPPED with a warning, neither checked nor refused
     /// ([`crate::dr::db::skipped_rules`]).
@@ -139,7 +141,8 @@ pub fn detailed_route_logged(db: &mut Db, tech: &Tech, opts: &Options, log: Sink
     let nets_written = end_fr(db, &d, &g, &p, &routes)?;
     drop(s);
     let routed_before = d.initial.iter().filter(|r| r.is_some()).count();
-    Ok(Summary { iterations, markers, markers_by_iteration, flow_by_iteration, nets_written, routed_before, rerouted: routes.rerouted.len(), skipped_rules: d.skipped_rules.clone(), lef58_not_checked: d.lef58_not_checked.clone(), area_patches_dropped_no_owner, no_routable_net: false })
+    let nets_fixed = (0..d.initial.len()).filter(|&n| d.is_fixed(n)).count();
+    Ok(Summary { iterations, markers, markers_by_iteration, flow_by_iteration, nets_written, routed_before, nets_fixed, rerouted: routes.rerouted.len(), skipped_rules: d.skipped_rules.clone(), lef58_not_checked: d.lef58_not_checked.clone(), area_patches_dropped_no_owner, no_routable_net: false })
 }
 
 /// The reference's DRT-0040 warning text (TritonRoute::main).
@@ -160,7 +163,7 @@ pub fn routable_terms(iterms: usize, bterms: usize) -> bool {
 impl Summary {
     /// The run that stopped at DRT-0040: no iteration, nothing written, the tech load's lists kept.
     fn no_routable_net(skipped_rules: Vec<crate::dr::db::SkippedRule>, lef58_not_checked: Vec<crate::dr::db::UnparsedProperty>) -> Summary {
-        Summary { iterations: 0, markers: 0, markers_by_iteration: Vec::new(), flow_by_iteration: Vec::new(), nets_written: 0, routed_before: 0, rerouted: 0, skipped_rules, lef58_not_checked, area_patches_dropped_no_owner: 0, no_routable_net: true }
+        Summary { iterations: 0, markers: 0, markers_by_iteration: Vec::new(), flow_by_iteration: Vec::new(), nets_written: 0, routed_before: 0, nets_fixed: 0, rerouted: 0, skipped_rules, lef58_not_checked, area_patches_dropped_no_owner: 0, no_routable_net: true }
     }
 }
 
@@ -195,6 +198,13 @@ pub struct DesignIn {
     pub lef58_not_checked: Vec<crate::dr::db::UnparsedProperty>,
     /// The design's vias on layers the router holds, as the max-spacing pass reads them.
     pub block_vias: Vec<BlockVia>,
+}
+
+impl DesignIn {
+    /// Whether the net came with a FIXED wire: it stays as it is.
+    pub fn is_fixed(&self, net: usize) -> bool {
+        self.initial[net].as_ref().is_some_and(|r| r.fixed)
+    }
 }
 
 /// The block's bottom routing layer (its minimum routing level), else layer 2.
@@ -897,6 +907,7 @@ pub fn dr(d: &DesignIn, g: &GuidesIn, p: &Prep, t: &TaOut, end_iteration: usize,
     let mut pa_reruns_seen = 0;
     log(Line::Info(194, "Start detail routing.".into()));
     let incremental = d.initial.iter().any(Option::is_some);
+    let has_fixed = (0..d.initial.len()).any(|n| d.is_fixed(n));
     let mut routes = DesignRoutes::with_initial(&p.tech, crate::dr::db::initial_shapes(&p.tech, &d.design.nets, &d.insts, &d.masters, &d.ports, &d.initial)?);
     let mut flow = FlowState::default();
     let mut clip = ClipSize::default();
@@ -924,7 +935,7 @@ pub fn dr(d: &DesignIn, g: &GuidesIn, p: &Prep, t: &TaOut, end_iteration: usize,
         // `increaseClipsize_`: set by a congested worker of the last OPTIMIZATION iteration (the only
         // flow that resets and sets it), read at the start of every row that does not rip up all.
         args.size = clip.size(&row, increase_clip);
-        args.ripup = crate::dr::flow::effective_ripup(args.ripup, incremental, iter);
+        args.ripup = crate::dr::flow::effective_ripup(args.ripup, incremental, has_fixed, iter);
         let s = crate::debug::stage(&format!("FlexDR::searchRepair/{iter}"));
         search_repair(&cx, &mut routes, &mut flow, iter, &args, &mut increase_clip, &mut max_spacing, &mut *log)?;
         drop(s);
@@ -1527,7 +1538,8 @@ fn run_queue(cx: &DrCtx<'_>, pv: &PaView, cw: &mut CostWorker<'_, '_>, nets: &[D
         maze_end_iter: args.maze_end,
         // The gc-version skip is DRC's alone (not NEARDRC's).
         markers_drive: args.ripup == RipUp::Drc,
-        pinned: &|i: usize| crate::dr::flow::ripup_pinned(args.ripup, d.initial[nets[i].net].is_some()),
+        net_fixed: &|i: usize| d.is_fixed(nets[i].net),
+        pinned: &|i: usize| crate::dr::flow::ripup_pinned(args.ripup, d.initial[nets[i].net].is_some(), d.is_fixed(nets[i].net)),
     };
     // The design's markers in the check box (or, with a re-check marker there, a check's; copies
     // too) cost first, then the via reservations.
@@ -1642,7 +1654,7 @@ pub fn end_fr(db: &mut Db, d: &DesignIn, g: &GuidesIn, p: &Prep, routes: &Design
     let names: Vec<String> = d.design.nets.iter().map(|n| n.name.clone()).collect();
     let has_ndr = |i: usize| d.design.nets[i].ndr.is_some();
     crate::dr::db::write_gcell_grid(db, &g.grid)?;
-    crate::dr::db::write_routes(db, &p.tech, d.tech.via_defs.len(), routes, &names, &has_ndr)?;
+    crate::dr::db::write_routes(db, &p.tech, d.tech.via_defs.len(), routes, &names, &has_ndr, &|n| d.is_fixed(n))?;
     Ok(crate::dr::design::net_shapes(routes).len())
 }
 
