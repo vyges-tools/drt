@@ -44,7 +44,12 @@ pub enum Group {
     EdgeWatch,
     /// The block-pin corner cost, each call (`c2t` / `c2m` / `c2c`).
     C2c,
+    /// One line per worker that took `SLOW_WORKER` or longer.
+    SlowWorker,
 }
+
+/// How long a worker runs before `Group::SlowWorker` tells of it.
+pub const SLOW_WORKER: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// One row of the group table: group, old variable, whether it is box-filtered, what it prints.
 pub struct Row {
@@ -56,7 +61,7 @@ pub struct Row {
 }
 
 /// The group table, listed by `--describe`.
-pub const GROUPS: [Row; 8] = [
+pub const GROUPS: [Row; 9] = [
     Row { group: Group::WorkerRecord, name: "vy_worker_record", old_var: "VYGW_OUT", boxed: false, what: "per-worker record at write-back + design markers per batch (file: VYGW_OUT, else VYGES_DEBUG_DIR/drt/worker-record.vygw, else stderr)" },
     Row { group: Group::WorkerDetail, name: "vy_worker_detail", old_var: "VYGW_BOX", boxed: true, what: "the boxed worker's best route shapes per net and best markers, after its record" },
     Row { group: Group::Queue, name: "vy_queue", old_var: "VYGD_QUEUE_BOX", boxed: true, what: "the boxed worker's route queue: q|R route, q|C check, q|M/q|X marker and sides, q|P push" },
@@ -65,6 +70,7 @@ pub const GROUPS: [Row; 8] = [
     Row { group: Group::Gc, name: "vy_gc", old_var: "VYGD_GC", boxed: false, what: "the check's view of an owner: gcinit / gcupd and its maximal rectangles" },
     Row { group: Group::EdgeWatch, name: "vy_edgewatch", old_var: "VYGD_EDGEWATCH", boxed: false, what: "one grid edge's costs at each step (VYGD_EDGEWATCH=z,x,y,d)" },
     Row { group: Group::C2c, name: "vy_c2c", old_var: "VYGC_C2C", boxed: false, what: "the block-pin corner cost, each call (c2t / c2m / c2c lines)" },
+    Row { group: Group::SlowWorker, name: "vy_slow_worker", old_var: "VYGD_SLOW_WORKER", boxed: false, what: "each worker that took 20 s or longer: iteration, seconds, route box, rip-up mode, costs, nets, markers" },
 ];
 
 fn row(g: Group) -> &'static Row {

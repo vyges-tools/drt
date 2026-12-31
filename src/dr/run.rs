@@ -1357,12 +1357,25 @@ fn stubborn_tiles_flow(cx: &DrCtx<'_>, routes: &mut DesignRoutes, flow_state: &m
 /// order is the one returned, as the serial loop would.
 fn route_batch(cx: &DrCtx<'_>, routes: &DesignRoutes, iter: usize, ripup_all: bool, jobs: &[(WorkerBoxes, crate::dr::flow::IterArgs)]) -> Res<Vec<WorkerResult>> {
     use rayon::prelude::*;
-    let routed: Vec<Res<WorkerResult>> = if rayon::current_num_threads() > 1 {
-        jobs.par_iter().map(|(w, a)| route_worker(cx, &cx.pv, routes, iter, a, ripup_all, w, None)).collect()
-    } else {
-        jobs.iter().map(|(w, a)| route_worker(cx, &cx.pv, routes, iter, a, ripup_all, w, None)).collect()
+    let one = |(w, a): &(WorkerBoxes, crate::dr::flow::IterArgs)| {
+        let start = std::time::Instant::now();
+        let r = route_worker(cx, &cx.pv, routes, iter, a, ripup_all, w, None);
+        slow_worker(iter, a, w, start.elapsed(), &r);
+        r
     };
+    let routed: Vec<Res<WorkerResult>> = if rayon::current_num_threads() > 1 { jobs.par_iter().map(one).collect() } else { jobs.iter().map(one).collect() };
     routed.into_iter().collect()
+}
+
+/// Debug group `drt:vy_slow_worker`: a worker that took long, on stderr as it ends. A few of them
+/// in a batch hold up the whole iteration.
+fn slow_worker(iter: usize, a: &crate::dr::flow::IterArgs, w: &WorkerBoxes, took: std::time::Duration, r: &Res<WorkerResult>) {
+    if took < crate::debug::SLOW_WORKER || !crate::debug::on(crate::debug::Group::SlowWorker) {
+        return;
+    }
+    let (nets, end, init) = r.as_ref().map_or((0, 0, 0), |(_, routed, markers, wm, _)| (routed.len(), markers.len(), wm.init_num));
+    let b = &w.route;
+    eprintln!("slow worker: iter {iter} {:.0} s box {},{} {},{} {a:?} nets rerouted {nets} markers {init} -> {end}", took.as_secs_f64(), b.xl, b.yl, b.xh, b.yh);
 }
 
 /// A routed worker: its boxes, each net's routes, its markers, its starting markers, and whether
